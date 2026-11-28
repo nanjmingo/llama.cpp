@@ -118,11 +118,11 @@ void llm_graph_set_training_relative_pos(
 }
 
 bool llm_graph_context::use_shared_kv_direct() const {
-    return cparams.training && hparams.has_shared_kv();
+    return cparams.training;
 }
 
 void llm_graph_context::resolve_shared_kv(uint32_t il, ggml_tensor * & k, ggml_tensor * & v) const {
-    if (!use_shared_kv_direct()) {
+    if (!cparams.training) {
         return;
     }
 

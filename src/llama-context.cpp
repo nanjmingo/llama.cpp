@@ -391,7 +391,7 @@ llama_context::llama_context(
         cparams.n_ubatch == cparams.n_ctx && cparams.n_batch >= cparams.n_ctx &&
         cparams.ctx_other == nullptr &&
         (cparams.kv_unified || cparams.n_ctx % cparams.n_seq_max == 0);
-    const bool no_alloc_kv_cache = full_context_training && !hparams.has_shared_kv();
+    const bool no_alloc_kv_cache = full_context_training;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -4204,9 +4204,6 @@ static void llama_warn_shared_kv_lora_gradients(
     }
 
     const llama_hparams & hparams = model.hparams;
-    if (full_context_training && hparams.has_shared_kv()) {
-        return;
-    }
 
     const uint32_t n_layers = std::min<uint32_t>(hparams.n_layer(), static_cast<uint32_t>(model.layers.size()));
     std::vector<uint32_t> shared_kv_consumers(n_layers, 0);
