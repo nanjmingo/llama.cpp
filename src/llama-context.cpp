@@ -14,7 +14,6 @@
 #include "llama-sampler.h"
 #include "llama.h"
 #include "llamango.h"
-#include "llamango-context.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -4195,69 +4194,20 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
 // training
 //
 
-static void llama_warn_shared_kv_lora_gradients(
-        const llama_model & model,
-        const llama_adapter_loras * loras,
-        bool full_context_training) {
-    if (!loras || loras->empty()) {
+static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter param_filter, void * userdata) {
+    if (!tensor || tensor->type != GGML_TYPE_F32) {
         return;
     }
-
-    const llama_hparams & hparams = model.hparams;
-
-    const uint32_t n_layers = std::min<uint32_t>(hparams.n_layer(), static_cast<uint32_t>(model.layers.size()));
-    std::vector<uint32_t> shared_kv_consumers(n_layers, 0);
-
-    for (uint32_t il = 0; il < n_layers; ++il) {
-        const uint32_t kv_source = hparams.kv_source(il);
-        if (kv_source < n_layers && kv_source != il) {
-            ++shared_kv_consumers[kv_source];
-        }
+    if (!param_filter(tensor, userdata)) {
+        return;
     }
-
-    auto warn_if_trainable = [&](const ggml_tensor * base_weight, uint32_t n_consumers) {
-        if (!base_weight) {
-            return;
-        }
-
-        for (const auto & [adapter, scale] : *loras) {
-            if (!adapter || scale == 0.0f) {
-                continue;
-            }
-            const auto it = adapter->ab_map.find(base_weight->name);
-            if (it == adapter->ab_map.end()) {
-                continue;
-            }
-
-            const llama_adapter_lora_weight & weight = it->second;
-            const bool train_a = weight.a && (weight.a->flags & GGML_TENSOR_FLAG_PARAM);
-            const bool train_b = weight.b && (weight.b->flags & GGML_TENSOR_FLAG_PARAM);
-            if (!train_a && !train_b) {
-                continue;
-            }
-
-            LLAMA_LOG_WARN("%s: LoRA target '%s' is a shared KV source for %u attention layer(s); "
-                           "gradients from those consumer layers cannot flow back through the KV cache, "
-                           "so this target receives incomplete gradients\n",
-                           __func__, base_weight->name, n_consumers);
-            break;
-        }
-    };
-
-    for (uint32_t il = 0; il < n_layers; ++il) {
-        const uint32_t n_consumers = shared_kv_consumers[il];
-        if (n_consumers == 0) {
-            continue;
-        }
-
-        const llama_layer & layer = model.layers[il];
-        warn_if_trainable(layer.wk, n_consumers);
-        warn_if_trainable(layer.wv, n_consumers);
-        warn_if_trainable(layer.wqkv, n_consumers);
-        warn_if_trainable(layer.wkv, n_consumers);
-        warn_if_trainable(layer.wkv_a_mqa, n_consumers);
-        warn_if_trainable(layer.wkv_b, n_consumers);
+    if (strcmp(tensor->name, "token_embd.weight") == 0) {
+        return; // FIXME
     }
+    if (strcmp(tensor->name, "rope_freqs.weight") == 0) {
+        return; // FIXME
+    }
+    ggml_set_param(tensor);
 }
 
 void llama_context::opt_init(struct llama_model * model, struct llama_opt_params lopt_params) {
@@ -4361,29 +4311,27 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     llama_opt_param_filter param_filter = lopt_params.param_filter;
     void * param_filter_ud              = lopt_params.param_filter_ud;
 
-  //llamango_set_param(model->tok_embd,        param_filter, param_filter_ud); // FIXME
-    llamango_set_param(model->type_embd,       param_filter, param_filter_ud);
-    llamango_set_param(model->pos_embd,        param_filter, param_filter_ud);
-    llamango_set_param(model->tok_norm,        param_filter, param_filter_ud);
-    llamango_set_param(model->tok_norm_b,      param_filter, param_filter_ud);
-    llamango_set_param(model->output_norm,     param_filter, param_filter_ud);
-    llamango_set_param(model->output_norm_b,   param_filter, param_filter_ud);
-    llamango_set_param(model->output,          param_filter, param_filter_ud);
-    llamango_set_param(model->output_b,        param_filter, param_filter_ud);
-    llamango_set_param(model->output_norm_enc, param_filter, param_filter_ud);
-    llamango_set_param(model->cls,             param_filter, param_filter_ud);
-    llamango_set_param(model->cls_b,           param_filter, param_filter_ud);
-    llamango_set_param(model->cls_out,         param_filter, param_filter_ud);
-    llamango_set_param(model->cls_out_b,       param_filter, param_filter_ud);
-    llamango_set_param(model->cls_norm,        param_filter, param_filter_ud);
+  //llama_set_param(model->tok_embd,        param_filter, param_filter_ud); // FIXME
+    llama_set_param(model->type_embd,       param_filter, param_filter_ud);
+    llama_set_param(model->pos_embd,        param_filter, param_filter_ud);
+    llama_set_param(model->tok_norm,        param_filter, param_filter_ud);
+    llama_set_param(model->tok_norm_b,      param_filter, param_filter_ud);
+    llama_set_param(model->output_norm,     param_filter, param_filter_ud);
+    llama_set_param(model->output_norm_b,   param_filter, param_filter_ud);
+    llama_set_param(model->output,          param_filter, param_filter_ud);
+    llama_set_param(model->output_b,        param_filter, param_filter_ud);
+    llama_set_param(model->output_norm_enc, param_filter, param_filter_ud);
+    llama_set_param(model->cls,             param_filter, param_filter_ud);
+    llama_set_param(model->cls_b,           param_filter, param_filter_ud);
+    llama_set_param(model->cls_out,         param_filter, param_filter_ud);
+    llama_set_param(model->cls_out_b,       param_filter, param_filter_ud);
+    llama_set_param(model->cls_norm,        param_filter, param_filter_ud);
 
     for (struct llama_layer & layer : model->layers) {
         for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
-            llamango_set_param(reinterpret_cast<struct ggml_tensor **>(&layer)[i], param_filter, param_filter_ud);
+            llama_set_param(reinterpret_cast<struct ggml_tensor **>(&layer)[i], param_filter, param_filter_ud);
         }
     }
-
-    llama_warn_shared_kv_lora_gradients(*model, loras.get(), cparams.training);
 }
 
 size_t llama_context::opt_state_size() const {

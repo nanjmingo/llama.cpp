@@ -122,7 +122,7 @@ bool llm_graph_context::use_shared_kv_direct() const {
 }
 
 void llm_graph_context::resolve_shared_kv(uint32_t il, ggml_tensor * & k, ggml_tensor * & v) const {
-    if (!cparams.training) {
+    if (!use_shared_kv_direct()) {
         return;
     }
 
