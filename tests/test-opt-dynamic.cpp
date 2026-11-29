@@ -182,6 +182,95 @@ static bool almost_equal(float a, float b, float tolerance = 1e-6f) {
     return std::isfinite(a) && std::isfinite(b) && std::fabs(a - b) <= tolerance;
 }
 
+static bool test_static_graph_accumulators_reset_between_periods(
+        ggml_backend_sched_t backend_sched,
+        ggml_backend_t backend) {
+    ggml_init_params params_model = {
+        /*.mem_size   =*/ 4 * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx_model = ggml_init(params_model);
+    if (!ctx_model) {
+        return false;
+    }
+
+    ggml_tensor * parameter = ggml_new_tensor_1d(ctx_model, GGML_TYPE_F32, 1);
+    ggml_set_name(parameter, "static_test_parameter");
+    ggml_set_param(parameter);
+
+    ggml_tensor * input = ggml_new_tensor_1d(ctx_model, GGML_TYPE_F32, 1);
+    ggml_set_name(input, "static_test_input");
+    ggml_set_input(input);
+
+    ggml_backend_buffer_t model_buffer = ggml_backend_alloc_ctx_tensors(ctx_model, backend);
+    if (!model_buffer) {
+        ggml_free(ctx_model);
+        return false;
+    }
+    const float initial_parameter = 1.0f;
+    ggml_backend_tensor_set(parameter, &initial_parameter, 0, sizeof(initial_parameter));
+
+    ggml_init_params params_compute = {
+        /*.mem_size   =*/ 4 * 1024 * 1024,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx_compute = ggml_init(params_compute);
+    if (!ctx_compute) {
+        ggml_backend_buffer_free(model_buffer);
+        ggml_free(ctx_model);
+        return false;
+    }
+
+    ggml_tensor * output = ggml_mul(ctx_compute, parameter, input);
+    ggml_set_name(output, "static_test_output");
+
+    ggml_opt_params opt_params = ggml_opt_default_params(backend_sched, GGML_OPT_LOSS_TYPE_SUM);
+    opt_params.ctx_compute = ctx_compute;
+    opt_params.inputs = input;
+    opt_params.outputs = output;
+    opt_params.opt_period = 2;
+    opt_params.optimizer = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
+    opt_params.get_opt_pars = get_test_optimizer_params;
+
+    ggml_opt_context_t opt_ctx = ggml_opt_init(opt_params);
+    if (!opt_ctx) {
+        ggml_free(ctx_compute);
+        ggml_backend_buffer_free(model_buffer);
+        ggml_free(ctx_model);
+        return false;
+    }
+
+    bool ok = true;
+    for (int epoch = 0; epoch < 2 && ok; ++epoch) {
+        for (int ibatch = 0; ibatch < 2; ++ibatch) {
+            ggml_opt_alloc(opt_ctx, /*backward =*/ true);
+            const float input_value = 1.0f;
+            ggml_backend_tensor_set(input, &input_value, 0, sizeof(input_value));
+            ggml_opt_eval(opt_ctx, nullptr);
+
+            ggml_tensor * grad_acc = ggml_opt_grad_acc(opt_ctx, parameter);
+            if (!grad_acc) {
+                ok = false;
+                break;
+            }
+            float actual = NAN;
+            ggml_backend_tensor_get(grad_acc, &actual, 0, sizeof(actual));
+            ok = almost_equal(actual, static_cast<float>(ibatch + 1));
+            if (!ok) {
+                break;
+            }
+        }
+    }
+
+    ggml_opt_free(opt_ctx);
+    ggml_free(ctx_compute);
+    ggml_backend_buffer_free(model_buffer);
+    ggml_free(ctx_model);
+    return ok;
+}
+
 static void report(const char * name, bool ok, int & passed, int & total) {
     std::printf("%s: %s\n", name, ok ? "PASS" : "FAIL");
     passed += ok ? 1 : 0;
@@ -214,6 +303,8 @@ int main() {
 
     report("graph_reset_resets_adamw_momenta",
         test_graph_reset_resets_adamw_momenta(), passed, total);
+    report("static_graph_accumulators_reset_between_periods",
+        test_static_graph_accumulators_reset_between_periods(backend_sched, backend), passed, total);
 
     const std::vector<int32_t> period_one = { 1, 1, 1, 1 };
     const std::vector<int32_t> period_two = { 2, 2 };
