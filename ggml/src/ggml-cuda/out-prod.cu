@@ -63,14 +63,11 @@ static __global__ void out_prod_convert_src1_tile(
 
     const int64_t row = i / ne10;
     const int64_t col = i % ne10;
-    const float value = *(const float *) (src1 + col * nb10 + row * nb11);
+    float value = *(const float *) (src1 + col * nb10 + row * nb11);
     if constexpr (std::is_same_v<compute_t, half>) {
-        dst1[i] = __float2half_rn(value * *scale);
-    } else if constexpr (std::is_same_v<compute_t, nv_bfloat16>) {
-        dst1[i] = __float2bfloat16(value);
-    } else {
-        dst1[i] = value;
+        value *= *scale;
     }
+    dst1[i] = ggml_cuda_cast<compute_t>(value);
 }
 
 template<typename compute_t>
@@ -270,16 +267,10 @@ static __global__ void out_prod_id_gather_kernel(
     const int64_t token = flat / n_expert_used;
     const src_t value = src[expert_slot * stride_exp + token * stride_tok + col];
 
-    if constexpr (std::is_same_v<src_t, float>) {
-        if constexpr (std::is_same_v<lowp_t, half>) {
-            dst[i] = __float2half_rn(value * (scale == nullptr ? 1.0f : *scale));
-        } else if constexpr (std::is_same_v<lowp_t, nv_bfloat16>) {
-            dst[i] = __float2bfloat16(value);
-        } else {
-            dst[i] = value;
-        }
+    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<lowp_t, half>) {
+        dst[i] = ggml_cuda_cast<lowp_t>(value * (scale == nullptr ? 1.0f : *scale));
     } else {
-        dst[i] = (lowp_t) value;
+        dst[i] = ggml_cuda_cast<lowp_t>(value);
     }
 }
 
@@ -307,13 +298,7 @@ static __global__ void out_prod_id_gather_batched_kernel(
     const ggml_cuda_mm_id_tile_spec spec = expert_ranges[expert];
     const int64_t expert_tokens = spec.col_high - spec.col_low;
     if (token_begin + token_i >= expert_tokens) {
-        if constexpr (std::is_same_v<lowp_t, half>) {
-            dst[i] = __float2half_rn(0.0f);
-        } else if constexpr (std::is_same_v<lowp_t, nv_bfloat16>) {
-            dst[i] = __float2bfloat16(0.0f);
-        } else {
-            dst[i] = 0.0f;
-        }
+        dst[i] = ggml_cuda_cast<lowp_t>(0.0f);
         return;
     }
 
@@ -322,16 +307,10 @@ static __global__ void out_prod_id_gather_batched_kernel(
     const int64_t token = flat / n_expert_used;
     const src_t value = src[expert_slot * stride_exp + token * stride_tok + col];
 
-    if constexpr (std::is_same_v<src_t, float>) {
-        if constexpr (std::is_same_v<lowp_t, half>) {
-            dst[i] = __float2half_rn(value * (scale == nullptr ? 1.0f : *scale));
-        } else if constexpr (std::is_same_v<lowp_t, nv_bfloat16>) {
-            dst[i] = __float2bfloat16(value);
-        } else {
-            dst[i] = value;
-        }
+    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<lowp_t, half>) {
+        dst[i] = ggml_cuda_cast<lowp_t>(value * (scale == nullptr ? 1.0f : *scale));
     } else {
-        dst[i] = (lowp_t) value;
+        dst[i] = ggml_cuda_cast<lowp_t>(value);
     }
 }
 

@@ -17,13 +17,6 @@ template <typename T> static __device__ __forceinline__ float fb_load(const T * 
 template <> __device__ __forceinline__ float fb_load<float>(const float * p, int64_t i) { return p[i]; }
 template <> __device__ __forceinline__ float fb_load<half>(const half * p, int64_t i) { return __half2float(p[i]); }
 
-static __device__ __forceinline__ float fb_slope(const fattn_back_params & P, int64_t h) {
-    if (P.max_bias <= 0.0f) {
-        return 1.0f;
-    }
-    return h < P.n_head_log2 ? powf(P.m0, h + 1) : powf(P.m1f, 2*(h - P.n_head_log2) + 1);
-}
-
 template <typename TK>
 static __device__ __forceinline__ float fb_score(const fattn_back_params & P, const float * qreg, const TK * kr, float mv, float & t) {
     const int lane = threadIdx.x;
@@ -62,7 +55,7 @@ static __global__ void fattn_back_rows_kernel(const fattn_back_params P,
     const float * dr = d + iq2*P.o1 + iq1*P.o2 + iq3*P.o3;
     const float * orow = o + iq2*P.o1 + iq1*P.o2 + iq3*P.o3;
     const half  * mr = mask ? mask + iq1*P.m1 + (iq2 % P.m_ne2)*P.m2 + (iq3 % P.m_ne3)*P.m3 : nullptr;
-    const float slope = fb_slope(P, iq2);
+    const float slope = get_alibi_slope(P.max_bias, static_cast<uint32_t>(iq2), P.n_head_log2, P.m0, P.m1f);
     const float sink  = sinks ? sinks[iq2] : -INFINITY;
 
     float qreg[FATTN_BACK_MAX_CHUNKS], dreg[FATTN_BACK_MAX_CHUNKS], dqreg[FATTN_BACK_MAX_CHUNKS];
@@ -170,7 +163,7 @@ static __global__ void fattn_back_keys_kernel(const fattn_back_params P,
 
     for (int64_t iq3 = ik3*P.rk3; iq3 < (ik3 + 1)*P.rk3; ++iq3) {
         for (int64_t iq2 = ik2*P.rk2; iq2 < (ik2 + 1)*P.rk2; ++iq2) {
-            const float slope = fb_slope(P, iq2);
+            const float slope = get_alibi_slope(P.max_bias, static_cast<uint32_t>(iq2), P.n_head_log2, P.m0, P.m1f);
             for (int64_t iq1 = 0; iq1 < P.N; ++iq1) {
                 const int64_t row = (iq3*P.HQ + iq2)*P.N + iq1;
                 const float L = Lbuf[row];
@@ -290,7 +283,7 @@ static __global__ void fattn_back_gemm_rows(const fattn_back_params P, float * S
     const int64_t h = blockIdx.y;
     float * srow = S + (h*R + i)*P.KV;
     const half * mrow = mask ? mask + (q0 + i)*P.m1 + (h % P.m_ne2)*P.m2 + (iq3 % P.m_ne3)*P.m3 : nullptr;
-    const float slope = fb_slope(P, h);
+    const float slope = get_alibi_slope(P.max_bias, static_cast<uint32_t>(h), P.n_head_log2, P.m0, P.m1f);
     const float sink  = sinks ? sinks[h] : -INFINITY;
 
     float M = sink;
@@ -364,7 +357,10 @@ static __global__ void fattn_back_gemm_ds(const fattn_back_params P, const float
     if (p > 0.0f) {
         g = p*(dP[idx] - Dbuf[h*R + i])*P.scale;
         if (P.softcap != 0.0f) {
-            const float mv = mask ? fb_slope(P, h)*__half2float(mask[(q0 + i)*P.m1 + (h % P.m_ne2)*P.m2 + (iq3 % P.m_ne3)*P.m3 + j]) : 0.0f;
+            const float mv = mask
+                ? get_alibi_slope(P.max_bias, static_cast<uint32_t>(h), P.n_head_log2, P.m0, P.m1f) *
+                    __half2float(mask[(q0 + i)*P.m1 + (h % P.m_ne2)*P.m2 + (iq3 % P.m_ne3)*P.m3 + j])
+                : 0.0f;
             const float t = (logf(p) + Lbuf[h*R + i] - mv)/P.softcap;
             g *= 1.0f - t*t;
         }
