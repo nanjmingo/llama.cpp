@@ -1,6 +1,6 @@
 set(TARGET llamango-qlora)
 set(QLORA_SOURCES
-    finetune-qlora.cpp
+    qlora.cpp
     training.cpp
     training-callback.cpp
     checkpoint.cpp
