@@ -135,7 +135,7 @@ When enabled, activation checkpointing retains every `l_out` layer boundary and 
 
 #### Precision Selection
 
-`--compute-type f32`, `f16`, and `bf16` set the matrix-multiplication compute precision. GGML stores this precision on the forward matmul op and propagates it to the corresponding backward matmul/out-product ops during automatic differentiation. The CUDA kernels convert supported inputs to that compute type; if the GPU does not support the requested low-precision type efficiently, they fall back to F32.
+`--compute-type f32`, `f16`, and `bf16` set the matrix-multiplication compute precision. GGML stores this precision on the forward matmul op and propagates it to the corresponding backward matmul/out-product ops during automatic differentiation. The CUDA kernels convert supported inputs to that compute type; if the GPU does not support the requested low-precision type efficiently, they fall back to F32. For CUDA `MUL_MAT` with explicit F16 source precision and F32 activations, the input is dynamically scaled before F16 conversion and the inverse scale is applied through GEMM alpha. This uses the same power-of-two max-absolute-value scaler as the routed matmul and out-product paths.
 
 `--compute-type q8` requests Q8 activations for forward quantized-weight kernels. The same Q8 compute-type value is propagated through the backward graph, where CUDA backward kernels use F16 because Q8 backward kernels are not supported. For floating-point weights, where Q8 activations are not applicable, the forward request resolves to F16. If the GPU does not support F16 computation, CUDA falls back to F32.
 

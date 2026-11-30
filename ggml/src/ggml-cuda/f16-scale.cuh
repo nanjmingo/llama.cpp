@@ -107,13 +107,29 @@ static __global__ void ggml_cuda_f16_scale_tensor_kernel(
     }
 }
 
-// Convert a contiguous F32 tile to F16 while applying the scale in the same pass.
+// Convert an F32 tensor to F16 while applying the scale in the same pass.
+template <bool is_contiguous>
 static __global__ void ggml_cuda_f16_scale_convert_kernel(
-        const float * src, half * dst, const int64_t n_elements, const float * scale) {
+        const char * __restrict__ src, half * __restrict__ dst,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2,
+        const size_t nb0, const size_t nb1, const size_t nb2, const size_t nb3,
+        const int64_t n_elements, const float * __restrict__ scale) {
     const int64_t stride = (int64_t) blockDim.x * gridDim.x;
+    const int64_t ne01 = ne0 * ne1;
+    const int64_t ne012 = ne01 * ne2;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
          i < n_elements; i += stride) {
-        dst[i] = __float2half_rn(src[i] * *scale);
+        float value;
+        if constexpr (is_contiguous) {
+            value = ((const float *) src)[i];
+        } else {
+            const int64_t i3 = i / ne012;
+            const int64_t i2 = (i / ne01) % ne2;
+            const int64_t i1 = (i / ne0) % ne1;
+            const int64_t i0 = i % ne0;
+            value = *(const float *) (src + i0 * nb0 + i1 * nb1 + i2 * nb2 + i3 * nb3);
+        }
+        dst[i] = __float2half_rn(value * *scale);
     }
 }
 
@@ -175,14 +191,26 @@ static void ggml_cuda_f16_scale_tensor(
 }
 
 static void ggml_cuda_f16_scale_convert(
-        const float * src, half * dst, const int64_t n_elements,
-        const float * scale, cudaStream_t stream) {
+        const ggml_tensor * src, half * dst, const float * scale, cudaStream_t stream) {
+    GGML_ASSERT(src->type == GGML_TYPE_F32);
+    const int64_t n_elements = ggml_nelements(src);
     if (n_elements == 0) {
         return;
     }
     constexpr int threads = 256;
     const int blocks = (int) std::min<int64_t>((n_elements + threads - 1) / threads, 4096);
-    ggml_cuda_f16_scale_convert_kernel<<<blocks, threads, 0, stream>>>(
-        src, dst, n_elements, scale);
+    if (ggml_is_contiguous(src)) {
+        ggml_cuda_f16_scale_convert_kernel<true><<<blocks, threads, 0, stream>>>(
+            (const char *) src->data, dst,
+            src->ne[0], src->ne[1], src->ne[2],
+            src->nb[0], src->nb[1], src->nb[2], src->nb[3],
+            n_elements, scale);
+    } else {
+        ggml_cuda_f16_scale_convert_kernel<false><<<blocks, threads, 0, stream>>>(
+            (const char *) src->data, dst,
+            src->ne[0], src->ne[1], src->ne[2],
+            src->nb[0], src->nb[1], src->nb[2], src->nb[3],
+            n_elements, scale);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
