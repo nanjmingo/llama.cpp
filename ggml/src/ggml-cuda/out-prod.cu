@@ -358,8 +358,19 @@ static void ggml_cuda_out_prod_id_grouped_impl(
     const int threads = 256;
     cublasPointerMode_t pointer_mode = CUBLAS_POINTER_MODE_HOST;
     CUBLAS_CHECK(cublasGetPointerMode(handle, &pointer_mode));
-    if (pointer_mode != CUBLAS_POINTER_MODE_HOST) {
-        CUBLAS_CHECK(cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_HOST));
+    const cublasPointerMode_t target_pointer_mode =
+        std::is_same_v<lowp_t, half> ? CUBLAS_POINTER_MODE_DEVICE : CUBLAS_POINTER_MODE_HOST;
+    if (pointer_mode != target_pointer_mode) {
+        CUBLAS_CHECK(cublasSetPointerMode(handle, target_pointer_mode));
+    }
+
+    const float * gemm_alpha = &alpha;
+    const float * gemm_beta = &beta;
+    if constexpr (std::is_same_v<lowp_t, half>) {
+        GGML_ASSERT(scale != nullptr);
+        // B is gathered as scale * src1; undo that factor in GEMM while accumulating tiles.
+        gemm_alpha = scale + 1;
+        gemm_beta = scale + 2;
     }
 
     const src0_t * a_base = (const src0_t *) src0->data;
@@ -403,28 +414,28 @@ static void ggml_cuda_out_prod_id_grouped_impl(
             if constexpr (std::is_same_v<lowp_t, float>) {
                 CUBLAS_CHECK(cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_T,
                     static_cast<int>(cols), static_cast<int>(rows), static_cast<int>(tile_capacity),
-                    &alpha, (const float *) a_gathered.ptr, static_cast<int>(cols),
+                    gemm_alpha, (const float *) a_gathered.ptr, static_cast<int>(cols),
                             static_cast<long long>(a_batch_stride),
                             (const float *) b_gathered.ptr, static_cast<int>(rows),
                             static_cast<long long>(b_batch_stride),
-                    &beta, d_base + static_cast<int64_t>(expert_begin) * dst_stride_e,
+                    gemm_beta, d_base + static_cast<int64_t>(expert_begin) * dst_stride_e,
                             static_cast<int>(cols), static_cast<long long>(dst_stride_e),
                     group_count));
             } else {
                 CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
                     static_cast<int>(cols), static_cast<int>(rows), static_cast<int>(tile_capacity),
-                    &alpha, a_gathered.ptr, data_type, static_cast<int>(cols),
+                    gemm_alpha, a_gathered.ptr, data_type, static_cast<int>(cols),
                             static_cast<long long>(a_batch_stride),
                             b_gathered.ptr, data_type, static_cast<int>(rows),
                             static_cast<long long>(b_batch_stride),
-                    &beta, d_base + static_cast<int64_t>(expert_begin) * dst_stride_e,
+                    gemm_beta, d_base + static_cast<int64_t>(expert_begin) * dst_stride_e,
                             CUDA_R_32F, static_cast<int>(cols), static_cast<long long>(dst_stride_e),
                     group_count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             }
         }
     }
 
-    if (pointer_mode != CUBLAS_POINTER_MODE_HOST) {
+    if (pointer_mode != target_pointer_mode) {
         CUBLAS_CHECK(cublasSetPointerMode(handle, pointer_mode));
     }
 }
@@ -495,8 +506,19 @@ static void ggml_cuda_out_prod_id_per_expert_impl(
     const int threads = 256;
     cublasPointerMode_t pointer_mode = CUBLAS_POINTER_MODE_HOST;
     CUBLAS_CHECK(cublasGetPointerMode(handle, &pointer_mode));
-    if (pointer_mode != CUBLAS_POINTER_MODE_HOST) {
-        CUBLAS_CHECK(cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_HOST));
+    const cublasPointerMode_t target_pointer_mode =
+        std::is_same_v<lowp_t, half> ? CUBLAS_POINTER_MODE_DEVICE : CUBLAS_POINTER_MODE_HOST;
+    if (pointer_mode != target_pointer_mode) {
+        CUBLAS_CHECK(cublasSetPointerMode(handle, target_pointer_mode));
+    }
+
+    const float * gemm_alpha = &alpha;
+    const float * gemm_beta = &beta;
+    if constexpr (std::is_same_v<lowp_t, half>) {
+        GGML_ASSERT(scale != nullptr);
+        // B is gathered as scale * src1; undo that factor in GEMM while accumulating tiles.
+        gemm_alpha = scale + 1;
+        gemm_beta = scale + 2;
     }
 
     const src0_t * a_base = (const src0_t *) src0->data;
@@ -532,21 +554,21 @@ static void ggml_cuda_out_prod_id_per_expert_impl(
             if constexpr (std::is_same_v<lowp_t, float>) {
                 CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_T,
                     static_cast<int>(cols), static_cast<int>(rows), static_cast<int>(tile_routes),
-                    &alpha, (const float *) a_gathered.ptr, static_cast<int>(cols),
+                    gemm_alpha, (const float *) a_gathered.ptr, static_cast<int>(cols),
                             (const float *) b_gathered.ptr, static_cast<int>(rows),
-                    &beta, d_base + dst_offset, static_cast<int>(cols)));
+                    gemm_beta, d_base + dst_offset, static_cast<int>(cols)));
             } else {
                 CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
                     static_cast<int>(cols), static_cast<int>(rows), static_cast<int>(tile_routes),
-                    &alpha, a_gathered.ptr, data_type, static_cast<int>(cols),
+                    gemm_alpha, a_gathered.ptr, data_type, static_cast<int>(cols),
                             b_gathered.ptr, data_type, static_cast<int>(rows),
-                    &beta, d_base + dst_offset, CUDA_R_32F, static_cast<int>(cols),
+                    gemm_beta, d_base + dst_offset, CUDA_R_32F, static_cast<int>(cols),
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             }
         }
     }
 
-    if (pointer_mode != CUBLAS_POINTER_MODE_HOST) {
+    if (pointer_mode != target_pointer_mode) {
         CUBLAS_CHECK(cublasSetPointerMode(handle, pointer_mode));
     }
 }
@@ -751,12 +773,11 @@ void ggml_cuda_out_prod_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
         if (use_fp16) {
             ggml_cuda_pool_alloc<unsigned int> absmax(ctx.pool(), 1);
-            ggml_cuda_pool_alloc<float> scales(ctx.pool(), 2);
-            ggml_cuda_f16_scale_init(src1, absmax.ptr, scales.ptr, stream);
+            ggml_cuda_pool_alloc<float> scales(ctx.pool(), 3);
+            ggml_cuda_f16_scale_init(src1, absmax.ptr, scales.ptr, stream, true);
             ggml_cuda_out_prod_id_grouped<half>(ctx, src0, src1, dst,
                 route_indices.ptr, expert_ranges.ptr, expert_ranges_host, max_expert_tokens,
                 grouped_expert_batch, CUDA_R_16F, scales.ptr);
-            ggml_cuda_f16_scale_tensor(dst, scales.ptr + 1, stream);
             return;
         }
         if (use_bf16) {
@@ -774,11 +795,10 @@ void ggml_cuda_out_prod_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     if (use_fp16) {
         ggml_cuda_pool_alloc<unsigned int> absmax(ctx.pool(), 1);
-        ggml_cuda_pool_alloc<float> scales(ctx.pool(), 2);
-        ggml_cuda_f16_scale_init(src1, absmax.ptr, scales.ptr, stream);
+        ggml_cuda_pool_alloc<float> scales(ctx.pool(), 3);
+        ggml_cuda_f16_scale_init(src1, absmax.ptr, scales.ptr, stream, true);
         ggml_cuda_out_prod_id_per_expert<half>(ctx, src0, src1, dst,
             route_indices.ptr, expert_ranges_host, max_expert_tokens, CUDA_R_16F, scales.ptr);
-        ggml_cuda_f16_scale_tensor(dst, scales.ptr + 1, stream);
         return;
     }
     if (use_bf16) {

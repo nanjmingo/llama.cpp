@@ -72,9 +72,14 @@ static __global__ void ggml_cuda_f16_scale_absmax_kernel(
     }
 }
 
+template <bool initialize_beta_one>
 static __global__ void ggml_cuda_f16_scale_compute_kernel(
         const unsigned int * absmax_bits, float * scales) {
     ggml_cuda_f16_scale_values(*absmax_bits, scales);
+    if constexpr (initialize_beta_one) {
+        // OUT_PROD_ID accumulates multiple GEMM tiles and uses device pointer mode.
+        scales[2] = 1.0f;
+    }
 }
 
 template <bool is_contiguous>
@@ -113,7 +118,8 @@ static __global__ void ggml_cuda_f16_scale_convert_kernel(
 }
 
 static void ggml_cuda_f16_scale_init(
-        const ggml_tensor * src, unsigned int * absmax_bits, float * scales, cudaStream_t stream) {
+        const ggml_tensor * src, unsigned int * absmax_bits, float * scales, cudaStream_t stream,
+        bool initialize_beta_one = false) {
     GGML_ASSERT(src->type == GGML_TYPE_F32);
     const int64_t n_elements = ggml_nelements(src);
     GGML_ASSERT(n_elements > 0);
@@ -135,7 +141,11 @@ static void ggml_cuda_f16_scale_init(
             n_elements, absmax_bits);
     }
     CUDA_CHECK(cudaGetLastError());
-    ggml_cuda_f16_scale_compute_kernel<<<1, 1, 0, stream>>>(absmax_bits, scales);
+    if (initialize_beta_one) {
+        ggml_cuda_f16_scale_compute_kernel<true><<<1, 1, 0, stream>>>(absmax_bits, scales);
+    } else {
+        ggml_cuda_f16_scale_compute_kernel<false><<<1, 1, 0, stream>>>(absmax_bits, scales);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
