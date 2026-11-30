@@ -7786,7 +7786,7 @@ static void ggml_compute_backward(
         } break;
         case GGML_OP_CONCAT: {
             const int32_t dim = ggml_get_op_params_i32(tensor, 0);
-            struct ggml_tensor * grad_cont = ggml_is_contiguous(grad) ? grad : ggml_cont(ctx, grad);
+            struct ggml_tensor * grad_cont = ggml_is_contiguous_to_1(grad) ? grad : ggml_cont(ctx, grad);
             if (src0_needs_grads) {
                 size_t offset = 0;
                 struct ggml_tensor * grad_a = ggml_view_4d(ctx, grad_cont,
