@@ -490,6 +490,18 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_SSM_SCAN:
             return ggml_get_op_params_i32(op, 0) == 1 || op->src[3]->ne[0] == 1;
+        case GGML_OP_EXT_OUT_PROD_ID:
+            return op->src[0] != nullptr && op->src[1] != nullptr && op->src[2] != nullptr
+                && op->type        == GGML_TYPE_F32
+                && op->src[0]->type == GGML_TYPE_F32
+                && op->src[1]->type == GGML_TYPE_F32
+                && op->src[2]->type == GGML_TYPE_I32;
+        case GGML_OP_EXT_MUL_MAT_ID_BACK:
+            return op->src[0] != nullptr && op->src[1] != nullptr && op->src[2] != nullptr && op->src[3] != nullptr
+                && op->type == GGML_TYPE_F32
+                && (op->src[0]->type == GGML_TYPE_F32 || ggml_get_type_traits(op->src[0]->type)->to_float != nullptr)
+                && op->src[1]->type == GGML_TYPE_F32
+                && op->src[2]->type == GGML_TYPE_I32;
         default:
             return true;
     }
@@ -695,6 +707,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_threadpool_free") == 0) {
         return (void *)ggml_threadpool_free;
+    }
+    if (strcmp(name, "ggml_threadpool_get_n_threads") == 0) {
+        return (void *)ggml_threadpool_get_n_threads;
     }
     if (strcmp(name, "ggml_threadpool_pause") == 0) {
         return (void *)ggml_threadpool_pause;
