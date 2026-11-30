@@ -116,8 +116,8 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
-
+                         bool   is_indexer = false,
+                         bool   no_alloc_kv_cache = false);
     ~llama_kv_cache() = default;
 
     //
@@ -350,6 +350,8 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    const bool no_alloc_kv_cache_data = false;
 
     size_t total_size() const;
 
