@@ -57,6 +57,16 @@ static __global__ void ggml_cuda_f16_scale_tensor_kernel(
     }
 }
 
+// Convert a contiguous F32 tile to F16 while applying the scale in the same pass.
+static __global__ void ggml_cuda_f16_scale_convert_kernel(
+        const float * src, half * dst, const int64_t n_elements, const float * scale) {
+    const int64_t stride = (int64_t) blockDim.x * gridDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+         i < n_elements; i += stride) {
+        dst[i] = __float2half_rn(src[i] * *scale);
+    }
+}
+
 static void ggml_cuda_f16_scale_init(
         const ggml_tensor * src, unsigned int * absmax_bits, float * scales, cudaStream_t stream) {
     GGML_ASSERT(src->type == GGML_TYPE_F32);
@@ -89,5 +99,18 @@ static void ggml_cuda_f16_scale_tensor(
         tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3],
         tensor->nb[0], tensor->nb[1], tensor->nb[2], tensor->nb[3],
         n_elements, scale);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static void ggml_cuda_f16_scale_convert(
+        const float * src, half * dst, const int64_t n_elements,
+        const float * scale, cudaStream_t stream) {
+    if (n_elements == 0) {
+        return;
+    }
+    constexpr int threads = 256;
+    const int blocks = (int) std::min<int64_t>((n_elements + threads - 1) / threads, 4096);
+    ggml_cuda_f16_scale_convert_kernel<<<blocks, threads, 0, stream>>>(
+        src, dst, n_elements, scale);
     CUDA_CHECK(cudaGetLastError());
 }
