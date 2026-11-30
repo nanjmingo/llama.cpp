@@ -2,6 +2,25 @@
 
 #include "common.cuh"
 
+// Return the power-of-two exponent that keeps round-to-nearest F16 conversion finite.
+// For binary16, values at or above 65520 round to infinity; values below it can
+// round to the largest finite value (65504).
+static __device__ __forceinline__ int ggml_cuda_f16_scale_exponent(const unsigned int absmax_bits) {
+    int exponent = 0;
+    if (absmax_bits > 0u && absmax_bits < 0x7F800000u) {
+        const int exp_adj = (int) ((absmax_bits + 0x00001000u) >> 23);
+        exponent = max(-126, min(126, 142 - exp_adj));
+    }
+    return exponent;
+}
+
+static __device__ __forceinline__ void ggml_cuda_f16_scale_values(
+        const unsigned int absmax_bits, float * scales) {
+    const int exponent = ggml_cuda_f16_scale_exponent(absmax_bits);
+    scales[0] = __uint_as_float((unsigned int) (127 + exponent) << 23);
+    scales[1] = __uint_as_float((unsigned int) (127 - exponent) << 23);
+}
+
 static __global__ void ggml_cuda_f16_scale_absmax_kernel(
         const char * src,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
@@ -29,15 +48,7 @@ static __global__ void ggml_cuda_f16_scale_absmax_kernel(
 
 static __global__ void ggml_cuda_f16_scale_compute_kernel(
         const unsigned int * absmax_bits, float * scales) {
-    const float max_abs = __uint_as_float(*absmax_bits);
-    int exponent = 0;
-    if (max_abs > 0.0f && isfinite(max_abs)) {
-        exponent = 14 - ilogbf(max_abs);
-        exponent = exponent < -126 ? -126 : exponent;
-        exponent = exponent > 126 ? 126 : exponent;
-    }
-    scales[0] = ldexpf(1.0f, exponent);
-    scales[1] = ldexpf(1.0f, -exponent);
+    ggml_cuda_f16_scale_values(*absmax_bits, scales);
 }
 
 static __global__ void ggml_cuda_f16_scale_tensor_kernel(

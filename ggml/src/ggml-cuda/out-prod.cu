@@ -38,14 +38,7 @@ static __global__ void out_prod_absmax_src1(
 
 static __global__ void out_prod_compute_scales(
         const unsigned int * absmax_bits, float * scales) {
-    const float max_abs = __uint_as_float(*absmax_bits);
-    int exponent = 0;
-    if (max_abs > 0.0f && isfinite(max_abs)) {
-        exponent = max(-126, min(126, 14 - ilogbf(max_abs)));
-    }
-
-    scales[0] = ldexpf(1.0f, exponent);
-    scales[1] = ldexpf(1.0f, -exponent);
+    ggml_cuda_f16_scale_values(*absmax_bits, scales);
     scales[2] = 0.0f;
     scales[3] = 1.0f;
 }
