@@ -530,11 +530,11 @@ llama_context::llama_context(
         llama_memory_params params_mem = {
             /*.type_k    =*/ params.type_k,
             /*.type_v    =*/ params.type_v,
-            /*.swa_full         =*/ params.swa_full,
-            /*.ctx_type         =*/ cparams.ctx_type,
-            /*.mem_other        =*/ llama_get_memory(cparams.ctx_other),
-            /*.no_alloc         =*/ model.no_alloc(),
-             no_alloc_kv_cache,
+            /*.swa_full  =*/ params.swa_full,
+            /*.ctx_type  =*/ cparams.ctx_type,
+            /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
+            /*.no_alloc  =*/ model.no_alloc(),
+            no_alloc_kv_cache,
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
@@ -3050,7 +3050,7 @@ llm_graph_params llama_context::graph_params(
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype,
-                                  bool     training_graph) const {
+                                    bool   training_graph) const {
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
@@ -3072,7 +3072,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
-         training_graph,
+        training_graph,
     };
 }
 
@@ -4491,11 +4491,8 @@ bool llama_context::opt_epoch_iter(
                 ggml_backend_tensor_set(labels, labels_batch.data(), 0, labels_batch.size() * sizeof(labels_batch[0]));
                 ggml_backend_tensor_set(weights, weights_batch.data(), 0, weights_batch.size() * sizeof(weights_batch[0]));
             }
-
             copy_experts.reset();
-
             ggml_opt_eval(opt_ctx, result);
-
             if (callback) {
                 callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);
             }

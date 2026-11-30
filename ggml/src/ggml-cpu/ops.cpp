@@ -5050,7 +5050,6 @@ void ggml_compute_forward_out_prod(
     }
 }
 
-
 // ggml_compute_forward_scale
 
 static void ggml_compute_forward_scale_f32(
@@ -11319,7 +11318,6 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
         }
     }
 }
-
 
 void ggml_compute_forward_dsv4_hc_comb(
         const ggml_compute_params * params,

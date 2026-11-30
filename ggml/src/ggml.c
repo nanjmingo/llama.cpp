@@ -3573,7 +3573,6 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
     return result;
 }
 
-
 // ggml_out_prod
 
 static inline bool ggml_can_out_prod(const struct ggml_tensor * t0, const struct ggml_tensor * t1) {
@@ -3628,7 +3627,6 @@ struct ggml_tensor * ggml_out_prod(
 
     return result;
 }
-
 
 // ggml_scale
 
@@ -5721,6 +5719,7 @@ struct ggml_tensor * ggml_flash_attn_back(
 
     return result;
 }
+
 // ggml_ssm_conv
 
 struct ggml_tensor * ggml_ssm_conv(
@@ -6364,14 +6363,6 @@ struct ggml_tensor * ggml_cross_entropy_loss_back(
     return result;
 }
 
-
-
-
-
-
-
-
-
 // opt_step_adamw
 
 struct ggml_tensor * ggml_opt_step_adamw(
@@ -6576,7 +6567,6 @@ struct ggml_tensor * ggml_gated_delta_net(
         int64_t               K) {
     return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false);
 }
-
 
 // ggml_lightning_indexer
 

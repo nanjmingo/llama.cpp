@@ -4700,7 +4700,7 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
 }
 
 // TODO: move these functions here
-static bool ggml_backend_cuda_device_supports_op_impl(ggml_backend_dev_t dev, const ggml_tensor * op) {
+static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
 
     // check if all the sources are allocated on this device
@@ -4865,6 +4865,30 @@ static bool ggml_backend_cuda_device_supports_op_impl(ggml_backend_dev_t dev, co
                     default:
                         return false;
                 }
+            }
+        case GGML_OP_OUT_PROD:
+            {
+                if (op->type != GGML_TYPE_F32 || op->src[0] == nullptr || op->src[1] == nullptr ||
+                    op->src[1]->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                const ggml_type src0_type = op->src[0]->type;
+                const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
+                if (src0_type == GGML_TYPE_F32) {
+                    return true;
+                }
+                if (src0_type == GGML_TYPE_BF16) {
+                    const size_t type_size = ggml_type_size(src0_type);
+                    return op->src[0]->nb[0] == type_size && op->src[0]->nb[1] % type_size == 0 &&
+                        fast_bf16_hardware_available(cc);
+                }
+                if (src0_type == GGML_TYPE_F16) {
+                    const size_t type_size = ggml_type_size(src0_type);
+                    return op->src[0]->nb[0] == type_size && op->src[0]->nb[1] % type_size == 0 &&
+                        fast_fp16_hardware_available(cc);
+                }
+                return ggml_is_quantized(src0_type) && ggml_is_contiguous(op->src[0]) &&
+                    ggml_get_to_fp16_cuda(src0_type) != nullptr && fast_fp16_hardware_available(cc);
             }
         case GGML_OP_GET_ROWS:
             {
@@ -5212,9 +5236,6 @@ static bool ggml_backend_cuda_device_supports_op_impl(ggml_backend_dev_t dev, co
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
-        case GGML_OP_EXT_CROSS_ENTROPY_LOSS_SPARSE:
-        case GGML_OP_EXT_CROSS_ENTROPY_LOSS_SPARSE_BACK:
-            return true;
         case GGML_OP_OPT_STEP_SGD:
         case GGML_OP_FILL:
         case GGML_OP_CUMSUM:
@@ -5234,29 +5255,6 @@ static bool ggml_backend_cuda_device_supports_op_impl(ggml_backend_dev_t dev, co
 #else
             return true;
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-        case GGML_OP_OUT_PROD: {
-            if (op->type != GGML_TYPE_F32 || op->src[0] == nullptr || op->src[1] == nullptr ||
-                op->src[1]->type != GGML_TYPE_F32) {
-                return false;
-            }
-            const ggml_type src0_type = op->src[0]->type;
-            const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
-            if (src0_type == GGML_TYPE_F32) {
-                return true;
-            }
-            if (src0_type == GGML_TYPE_BF16) {
-                const size_t type_size = ggml_type_size(src0_type);
-                return op->src[0]->nb[0] == type_size && op->src[0]->nb[1] % type_size == 0 &&
-                    fast_bf16_hardware_available(cc);
-            }
-            if (src0_type == GGML_TYPE_F16) {
-                const size_t type_size = ggml_type_size(src0_type);
-                return op->src[0]->nb[0] == type_size && op->src[0]->nb[1] % type_size == 0 &&
-                    fast_fp16_hardware_available(cc);
-            }
-            return ggml_is_quantized(src0_type) && ggml_is_contiguous(op->src[0]) &&
-                ggml_get_to_fp16_cuda(src0_type) != nullptr && fast_fp16_hardware_available(cc);
-        }
         case GGML_OP_EXT_OUT_PROD_ID: {
             if (op->src[0] == nullptr || op->src[1] == nullptr || op->src[2] == nullptr ||
                     op->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32 ||
@@ -5339,15 +5337,12 @@ static bool ggml_backend_cuda_device_supports_op_impl(ggml_backend_dev_t dev, co
         case GGML_OP_EXT_FUSED_LINEAR_CROSS_ENTROPY_BACK:
             return op->src[1] && op->src[2] && op->src[2]->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op->src[2]);
-
+        case GGML_OP_EXT_CROSS_ENTROPY_LOSS_SPARSE:
+        case GGML_OP_EXT_CROSS_ENTROPY_LOSS_SPARSE_BACK:
+            return true;
         default:
             return false;
     }
-}
-
-
-static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
-    return ggml_backend_cuda_device_supports_op_impl(dev, op);
 }
 
 static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -5374,10 +5369,8 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
 
 static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
-    const int64_t batch_size = get_op_batch_size(op);
-    const bool offload = batch_size >= dev_ctx->op_offload_min_batch_size;
 
-    return offload;
+    return get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
 }
 
 static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_t dev) {
