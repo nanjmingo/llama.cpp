@@ -2906,8 +2906,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int64_t tile_rows = std::min<int64_t>(ne_get_rows, rows_per_tile);
 
     ggml_cuda_pool_alloc<char> src1_tile(ctx.pool(), tile_rows * ne10 * ts_src1_sorted);
-    ggml_cuda_pool_alloc<half> src1_f16_tile(ctx.pool());
     ggml_cuda_pool_alloc<char> dst_tile(ctx.pool(), tile_rows * ne0 * ts_dst_sorted);
+    // Keep declarations in allocation order: the VMM pool frees allocations in reverse order.
+    ggml_cuda_pool_alloc<half> src1_f16_tile(ctx.pool());
     ggml_cuda_pool_alloc<unsigned int> src1_absmax(ctx.pool());
     ggml_cuda_pool_alloc<float> src1_scales(ctx.pool());
     ggml_cuda_pool_alloc<float> src1_beta(ctx.pool());
