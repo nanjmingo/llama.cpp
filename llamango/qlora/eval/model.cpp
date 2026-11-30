@@ -104,6 +104,14 @@ void validate_gpu_backend(const ModelOptions & options) {
     detail::require(found_gpu, "--n-gpu-layers requests GPU offload, but no GPU backend device is available");
 }
 
+std::string model_architecture(const llama_model * model) {
+    char architecture[128];
+    const int32_t size = llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture));
+    detail::require(size > 0 && static_cast<size_t>(size) < sizeof(architecture),
+                    "model has invalid general.architecture metadata");
+    return std::string(architecture, static_cast<size_t>(size));
+}
+
 }
 
 Model::Impl::Impl(ModelOptions opts, ModelPrecisionConfig precision_config)
@@ -131,7 +139,7 @@ Model::Impl::Impl(ModelOptions opts, ModelPrecisionConfig precision_config)
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
         temporary_adapter_file.path = std::filesystem::temp_directory_path() /
             ("qlora-model-precision-" + std::to_string(stamp) + ".gguf");
-        detail::require(save_adapter(prepared.refs, temporary_adapter_file.path.string(), model->arch_name(),
+        detail::require(save_adapter(prepared.refs, temporary_adapter_file.path.string(), model_architecture(model.get()),
                                      detail::kAlpha, options.model_path),
                         "failed to write the temporary LoRA adapter");
         prepared = {};
