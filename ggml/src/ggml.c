@@ -7317,7 +7317,7 @@ static void ggml_compute_backward(
             if (src0_needs_grads) {
                 float eps;
                 memcpy(&eps, tensor->op_params, sizeof(float));
-                struct ggml_tensor * grad_cont = ggml_is_contiguous_to_1(grad) ? grad : ggml_cont(ctx, grad);
+                struct ggml_tensor * grad_cont = ggml_is_contiguous(grad) ? grad : ggml_cont(ctx, grad);
                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_rms_norm_back(ctx, grad_cont, src0, eps));
             }
         } break;
@@ -7786,7 +7786,7 @@ static void ggml_compute_backward(
         } break;
         case GGML_OP_CONCAT: {
             const int32_t dim = ggml_get_op_params_i32(tensor, 0);
-            struct ggml_tensor * grad_cont = ggml_is_contiguous(grad) ? grad : ggml_cont(ctx, grad);
+            struct ggml_tensor * grad_cont = ggml_is_contiguous_to_1(grad) ? grad : ggml_cont(ctx, grad);
             if (src0_needs_grads) {
                 size_t offset = 0;
                 struct ggml_tensor * grad_a = ggml_view_4d(ctx, grad_cont,
