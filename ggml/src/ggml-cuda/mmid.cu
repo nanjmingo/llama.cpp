@@ -356,12 +356,11 @@ static __global__ void mul_mat_id_back_gather_lowp_kernel(
 
     for (int64_t row = blockIdx.x * blockDim.x + threadIdx.x;
          row < chunk_dim; row += gridDim.x * blockDim.x) {
-        const float value = grad_route[(output_offset + row) * grad_nb0];
+        float value = grad_route[(output_offset + row) * grad_nb0];
         if constexpr (std::is_same_v<dst_t, half>) {
-            gathered_route[row] = __float2half_rn(value * *scale);
-        } else {
-            gathered_route[row] = __float2bfloat16(value);
+            value *= *scale;
         }
+        gathered_route[row] = ggml_cuda_cast<dst_t>(value);
     }
 }
 
@@ -418,11 +417,7 @@ static __global__ void mul_mat_id_back_convert_weights_f32_kernel(
     if (i >= n) {
         return;
     }
-    if constexpr (std::is_same_v<lowp_t, half>) {
-        dst[i] = __float2half_rn(src[i]);
-    } else {
-        dst[i] = __float2bfloat16(src[i]);
-    }
+    dst[i] = ggml_cuda_cast<lowp_t>(src[i]);
 }
 
 void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
