@@ -288,10 +288,16 @@ int main(int argc, char ** argv) {
         params.n_ctx = model_context_length;
     }
     if (params.n_ctx > 0) {
-        if (!batch_size_specified) {
+        const auto n_ctx_unpadded = params.n_ctx;
+        params.n_ctx = GGML_PAD(n_ctx_unpadded, 256);
+
+        if (!batch_size_specified || params.n_batch == n_ctx_unpadded) {
             params.n_batch = params.n_ctx;
+        } else if (params.n_batch % n_ctx_unpadded == 0) {
+            params.n_batch = params.n_batch / n_ctx_unpadded * params.n_ctx;
         }
-        if (!ubatch_size_specified) {
+
+        if (!ubatch_size_specified || params.n_ubatch == n_ctx_unpadded) {
             params.n_ubatch = params.n_ctx;
         }
     }
