@@ -2190,12 +2190,10 @@ static void ggml_cuda_mul_mat_cublas(
             compute_type = GGML_TYPE_F32;
         }
     }
-    if (prec == GGML_PREC_F32 || use_f32_src1) {
+    if (prec == GGML_PREC_F32) {
         compute_type = GGML_TYPE_F32;
-    } else if (use_bf16_src1 || (prec == GGML_PREC_BF16 && compute_type == GGML_TYPE_F16)) {
+    } else if (prec == GGML_PREC_BF16 && compute_type == GGML_TYPE_F16) {
         compute_type = fast_bf16_hardware_available(cc) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
-    } else if (use_f16_src1) {
-        compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
     }
 
     const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
@@ -2276,73 +2274,33 @@ static void ggml_cuda_mul_mat_cublas(
         }
     };
 
-    if (src0_convert_size > max_convert_size && src1_convert_size > max_convert_size) {
-        const size_t row_size = src0_convert_size / src0->ne[1];
-        const size_t col_size = src1_convert_size / src1->ne[1];
-        const int64_t rows_per_chunk = std::max<int64_t>(1, (int64_t) (max_convert_size / row_size));
-        const int64_t cols_per_chunk = std::max<int64_t>(1, (int64_t) (max_convert_size / col_size));
+    const int64_t rows_per_chunk = src0_convert_size > max_convert_size
+        ? std::max<int64_t>(1, (int64_t) (max_convert_size / (src0_convert_size / src0->ne[1])))
+        : src0->ne[1];
+    const int64_t cols_per_chunk = src1_convert_size > max_convert_size
+        ? std::max<int64_t>(1, (int64_t) (max_convert_size / (src1_convert_size / src1->ne[1])))
+        : src1->ne[1];
 
-        if (rows_per_chunk < src0->ne[1] || cols_per_chunk < src1->ne[1]) {
-            ggml_tensor src0_chunk = *src0;
-            ggml_tensor src1_chunk = *src1;
-            ggml_tensor dst_chunk = *dst;
+    if (rows_per_chunk < src0->ne[1] || cols_per_chunk < src1->ne[1]) {
+        ggml_tensor src0_chunk = *src0;
+        ggml_tensor src1_chunk = *src1;
+        ggml_tensor dst_chunk = *dst;
 
-            for (int64_t i01 = 0; i01 < src0->ne[1]; i01 += rows_per_chunk) {
-                src0_chunk.ne[1] = std::min(rows_per_chunk, src0->ne[1] - i01);
-                src0_chunk.data = (char *) src0->data + i01*src0->nb[1];
-                dst_chunk.ne[0] = src0_chunk.ne[1];
-
-                for (int64_t i11 = 0; i11 < src1->ne[1]; i11 += cols_per_chunk) {
-                    src1_chunk.ne[1] = std::min(cols_per_chunk, src1->ne[1] - i11);
-                    src1_chunk.data = (char *) src1->data + i11 * src1->nb[1];
-                    dst_chunk.ne[1] = src1_chunk.ne[1];
-                    dst_chunk.data = (char *) dst->data + i01*dst->nb[0] + i11 * dst->nb[1];
-                    run(&src0_chunk, &src1_chunk, &dst_chunk);
-                }
-            }
-            restore_pointer_mode();
-            return;
-        }
-    } else if (src0_convert_size > max_convert_size && src0_convert_size >= src1_convert_size) {
-        const size_t row_size = src0_convert_size / src0->ne[1];
-        const int64_t rows_per_chunk = std::max<int64_t>(1, (int64_t) (max_convert_size / row_size));
-
-        if (rows_per_chunk < src0->ne[1]) {
-            ggml_tensor src0_chunk = *src0;
-            ggml_tensor dst_chunk = *dst;
-
-            for (int64_t i01 = 0; i01 < src0->ne[1]; i01 += rows_per_chunk) {
-                src0_chunk.ne[1] = std::min(rows_per_chunk, src0->ne[1] - i01);
-                src0_chunk.data = (char *) src0->data + i01*src0->nb[1];
-
-                dst_chunk.ne[0] = src0_chunk.ne[1];
-                dst_chunk.data = (char *) dst->data + i01*dst->nb[0];
-
-                run(&src0_chunk, src1, &dst_chunk);
-            }
-            restore_pointer_mode();
-            return;
-        }
-    } else if (src1_convert_size > max_convert_size) {
-        const size_t col_size = src1_convert_size / src1->ne[1];
-        const int64_t cols_per_chunk = std::max<int64_t>(1, (int64_t) (max_convert_size / col_size));
-
-        if (cols_per_chunk < src1->ne[1]) {
-            ggml_tensor src1_chunk = *src1;
-            ggml_tensor dst_chunk = *dst;
+        for (int64_t i01 = 0; i01 < src0->ne[1]; i01 += rows_per_chunk) {
+            src0_chunk.ne[1] = std::min(rows_per_chunk, src0->ne[1] - i01);
+            src0_chunk.data = (char *) src0->data + i01 * src0->nb[1];
+            dst_chunk.ne[0] = src0_chunk.ne[1];
 
             for (int64_t i11 = 0; i11 < src1->ne[1]; i11 += cols_per_chunk) {
                 src1_chunk.ne[1] = std::min(cols_per_chunk, src1->ne[1] - i11);
                 src1_chunk.data = (char *) src1->data + i11 * src1->nb[1];
-
                 dst_chunk.ne[1] = src1_chunk.ne[1];
-                dst_chunk.data = (char *) dst->data + i11 * dst->nb[1];
-
-                run(src0, &src1_chunk, &dst_chunk);
+                dst_chunk.data = (char *) dst->data + i01 * dst->nb[0] + i11 * dst->nb[1];
+                run(&src0_chunk, &src1_chunk, &dst_chunk);
             }
-            restore_pointer_mode();
-            return;
         }
+        restore_pointer_mode();
+        return;
     }
 
     run(src0, src1, dst);
