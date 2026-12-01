@@ -9,45 +9,19 @@
 #include <type_traits>
 #include <vector>
 
-static __global__ void out_prod_absmax_src1(
-        const char * src1, const int64_t n_rows, const int64_t n_cols,
-        const size_t nb10, const size_t nb11, unsigned int * absmax_bits) {
-    float value_max = 0.0f;
-    for (int64_t row = blockIdx.x; row < n_rows; row += gridDim.x) {
-        const float * row_data = (const float *) (src1 + row * nb11);
-        for (int64_t col = threadIdx.x; col < n_cols; col += blockDim.x) {
-            value_max = fmaxf(value_max, fabsf(*(const float *) ((const char *) row_data + col * nb10)));
-        }
-    }
-
-    value_max = warp_reduce_max(value_max);
-    __shared__ float warp_max[WARP_SIZE];
-    if (threadIdx.x % WARP_SIZE == 0) {
-        warp_max[threadIdx.x / WARP_SIZE] = value_max;
-    }
-    __syncthreads();
-
-    if (threadIdx.x < WARP_SIZE) {
-        value_max = threadIdx.x < blockDim.x / WARP_SIZE ? warp_max[threadIdx.x] : 0.0f;
-        value_max = warp_reduce_max(value_max);
-        if (threadIdx.x == 0) {
-            atomicMax(absmax_bits, __float_as_uint(value_max));
-        }
-    }
-}
-
-static __global__ void out_prod_compute_scales(
-        const unsigned int * absmax_bits, float * scales) {
-    ggml_cuda_f16_scale_values(*absmax_bits, scales);
-    scales[2] = 0.0f;
-    scales[3] = 1.0f;
-}
+static __global__ void k_compute_out_prod_ptrs(
+        const float * src0_d, const float * src1_d, float * dst_d,
+        const float ** ptrs_a, const float ** ptrs_b, float ** ptrs_c,
+        const int64_t ne2, const int64_t ne3,
+        const int64_t dps2, const int64_t dps3,
+        const size_t s02, const size_t s03,
+        const size_t s12, const size_t s13,
+        const size_t s2, const size_t s3);
 
 template<typename compute_t>
 static __global__ void out_prod_convert_src1_tile(
         const char * src1, compute_t * dst1, const int64_t ne10,
-        const int64_t n_rows, const size_t nb10, const size_t nb11,
-        const float * scale) {
+        const int64_t n_rows, const size_t nb10, const size_t nb11) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t n = ne10 * n_rows;
     if (i >= n) {
@@ -56,10 +30,7 @@ static __global__ void out_prod_convert_src1_tile(
 
     const int64_t row = i / ne10;
     const int64_t col = i % ne10;
-    float value = *(const float *) (src1 + col * nb10 + row * nb11);
-    if constexpr (std::is_same_v<compute_t, half>) {
-        value *= *scale;
-    }
+    const float value = *(const float *) (src1 + col * nb10 + row * nb11);
     dst1[i] = ggml_cuda_cast<compute_t>(value);
 }
 
@@ -103,14 +74,101 @@ static void ggml_cuda_out_prod_lowp(
     GGML_ASSERT(ne2 % src0->ne[2] == 0 && ne3 % src0->ne[3] == 0);
     GGML_ASSERT(ne2 == src1->ne[2] && ne3 == src1->ne[3]);
 
+    cudaStream_t   stream = ctx.stream();
+    cublasHandle_t handle = ctx.cublas_handle();
+    CUBLAS_CHECK(cublasSetStream(handle, stream));
+
+    const int64_t dps2 = ne2 / ne02;
+    const int64_t dps3 = ne3 / ne03;
+    const bool src1_T = ggml_is_transposed(src1);
+    const bool convert_src1 = !std::is_same_v<compute_t, float> ||
+        (src1_T ? nb11 : nb10) != sizeof(float);
+    const float alpha = 1.0f;
+    const float beta = accumulate ? 1.0f : 0.0f;
+    const int64_t ldc = nb1 / sizeof(float);
+
+    // F32 x F32 -> F32 needs no conversion workspace when src1's inner stride
+    // is cuBLAS-compatible. Batch independent GEMMs across dimensions 2 and 3.
+    if constexpr (std::is_same_v<compute_t, float>) {
+        if (!convert_src0 && !convert_src1) {
+            const float * src0_d = (const float *) src0->data;
+            const float * src1_d = (const float *) src1->data;
+            float * dst_d = (float *) dst->data;
+
+            const int64_t lda = nb01 / sizeof(float);
+            const cublasOperation_t src1_cublas_op = src1_T ? CUBLAS_OP_N : CUBLAS_OP_T;
+            const int64_t ldb = (src1_T ? nb10 : nb11) / sizeof(float);
+
+            const size_t s02 = nb02 / sizeof(float);
+            const size_t s03 = nb03 / sizeof(float);
+            const size_t s12 = nb12 / sizeof(float);
+            const size_t s13 = nb13 / sizeof(float);
+            const size_t s2 = nb2 / sizeof(float);
+            const size_t s3 = nb3 / sizeof(float);
+
+            GGML_ASSERT(ne2 > 0 && ne3 > 0);
+            GGML_ASSERT(ne2 <= std::numeric_limits<int>::max() / ne3);
+            GGML_ASSERT(ne0 <= std::numeric_limits<int>::max());
+            GGML_ASSERT(ne1 <= std::numeric_limits<int>::max());
+            GGML_ASSERT(ne01 <= std::numeric_limits<int>::max());
+            GGML_ASSERT(lda <= std::numeric_limits<int>::max());
+            GGML_ASSERT(ldb <= std::numeric_limits<int>::max());
+            GGML_ASSERT(ldc <= std::numeric_limits<int>::max());
+
+            if (dps2 == 1 && ne2 > 1) {
+                // src0 has a uniform stride along dim 2; batch the inner loop.
+                const int batch_count = (int) ne2;
+                for (int64_t i3 = 0; i3 < ne3; ++i3) {
+                    CUBLAS_CHECK(cublasSgemmStridedBatched(handle, CUBLAS_OP_N, src1_cublas_op,
+                        (int) ne0, (int) ne1, (int) ne01,
+                        &alpha, src0_d + (i3 / dps3) * s03, (int) lda, (long long) s02,
+                                src1_d +  i3          * s13, (int) ldb, (long long) s12,
+                        &beta,  dst_d  +  i3          * s3,  (int) ldc, (long long) s2,
+                        batch_count));
+                }
+            } else if (ne2 > 1 || ne3 > 1) {
+                // Broadcasting src0 can produce non-uniform batch strides.
+                const int batch_count = (int) (ne2 * ne3);
+                ggml_cuda_pool_alloc<const float *> ptrs_a(ctx.pool(), batch_count);
+                ggml_cuda_pool_alloc<const float *> ptrs_b(ctx.pool(), batch_count);
+                ggml_cuda_pool_alloc<float *> ptrs_c(ctx.pool(), batch_count);
+
+                const dim3 block_dims(16, 16);
+                const dim3 grid_dims(
+                    (ne2 + block_dims.x - 1) / block_dims.x,
+                    (ne3 + block_dims.y - 1) / block_dims.y);
+                k_compute_out_prod_ptrs<<<grid_dims, block_dims, 0, stream>>>(
+                    src0_d, src1_d, dst_d,
+                    ptrs_a.ptr, ptrs_b.ptr, ptrs_c.ptr,
+                    ne2, ne3, dps2, dps3, s02, s03, s12, s13, s2, s3);
+                CUDA_CHECK(cudaGetLastError());
+
+                CUBLAS_CHECK(cublasSgemmBatched(handle, CUBLAS_OP_N, src1_cublas_op,
+                    (int) ne0, (int) ne1, (int) ne01,
+                    &alpha, ptrs_a.ptr, (int) lda,
+                            ptrs_b.ptr, (int) ldb,
+                    &beta,  ptrs_c.ptr, (int) ldc,
+                    batch_count));
+            } else {
+                CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_N, src1_cublas_op,
+                    (int) ne0, (int) ne1, (int) ne01,
+                    &alpha, src0_d, (int) lda,
+                            src1_d, (int) ldb,
+                    &beta,  dst_d,  (int) ldc));
+            }
+            return;
+        }
+    }
+
     constexpr size_t workspace_max = 64ull * 1024 * 1024;
-    const int64_t elements_per_row = (convert_src0 ? ne00 : 0) + ne10;
+    const int64_t elements_per_row = (convert_src0 ? ne00 : 0) + (convert_src1 ? ne10 : 0);
     const int64_t rows_per_tile = std::max<int64_t>(1,
         std::min<int64_t>(ne01, workspace_max / (sizeof(compute_t) * elements_per_row)));
     const int64_t src0_tile_elements = convert_src0 ? ne00 * rows_per_tile : 0;
-    ggml_cuda_pool_alloc<compute_t> workspace(ctx.pool(), src0_tile_elements + ne10 * rows_per_tile);
+    const int64_t src1_tile_elements = convert_src1 ? ne10 * rows_per_tile : 0;
+    ggml_cuda_pool_alloc<compute_t> workspace(ctx.pool(), src0_tile_elements + src1_tile_elements);
     compute_t * src0_temp = convert_src0 ? workspace.ptr : nullptr;
-    compute_t * src1_temp = workspace.ptr + src0_tile_elements;
+    compute_t * src1_temp = convert_src1 ? workspace.ptr + src0_tile_elements : nullptr;
     ggml_cuda_pool_alloc<unsigned int> absmax(ctx.pool());
     ggml_cuda_pool_alloc<float> scales(ctx.pool());
     if constexpr (std::is_same_v<compute_t, half>) {
@@ -118,16 +176,13 @@ static void ggml_cuda_out_prod_lowp(
         scales.alloc(4);
     }
 
-    cudaStream_t   stream = ctx.stream();
-    cublasHandle_t handle = ctx.cublas_handle();
-    CUBLAS_CHECK(cublasSetStream(handle, stream));
-
-    const int64_t dps2 = ne2 / ne02;
-    const int64_t dps3 = ne3 / ne03;
     const int threads = 256;
-    const float alpha = 1.0f;
     const size_t compute_size = sizeof(compute_t);
-    const int64_t ldc = nb1 / sizeof(float);
+    const int64_t lda = convert_src0 ? ne00 : nb01 / compute_size;
+    const cublasOperation_t src1_cublas_op = convert_src1 ? CUBLAS_OP_T :
+        (src1_T ? CUBLAS_OP_N : CUBLAS_OP_T);
+    const int64_t ldb = convert_src1 ? ne10 :
+        (src1_T ? nb10 : nb11) / sizeof(float);
     cublasPointerMode_t pointer_mode = CUBLAS_POINTER_MODE_HOST;
     if constexpr (std::is_same_v<compute_t, half>) {
         CUBLAS_CHECK(cublasGetPointerMode(handle, &pointer_mode));
@@ -140,16 +195,13 @@ static void ggml_cuda_out_prod_lowp(
                 (i2 / dps2) * nb02 + (i3 / dps3) * nb03;
             const char * src1_batch = (const char *) src1->data + i2 * nb12 + i3 * nb13;
             float * dst_batch = (float *) ((char *) dst->data + i2 * nb2 + i3 * nb3);
-            const int64_t lda = convert_src0 ? ne00 : nb01 / compute_size;
 
             if constexpr (std::is_same_v<compute_t, half>) {
-                CUDA_CHECK(cudaMemsetAsync(absmax.ptr, 0, sizeof(unsigned int), stream));
-                const int nblocks = (int) std::min<int64_t>(ne11, 4096);
-                out_prod_absmax_src1<<<nblocks, threads, 0, stream>>>(
-                    src1_batch, ne11, ne10, nb10, nb11, absmax.ptr);
-                CUDA_CHECK(cudaGetLastError());
-                out_prod_compute_scales<<<1, 1, 0, stream>>>(absmax.ptr, scales.ptr);
-                CUDA_CHECK(cudaGetLastError());
+                ggml_tensor src1_batch_view = *src1;
+                src1_batch_view.ne[2] = 1;
+                src1_batch_view.ne[3] = 1;
+                src1_batch_view.data = const_cast<char *>(src1_batch);
+                ggml_cuda_f16_scale_init(&src1_batch_view, absmax.ptr, scales.ptr, stream, true, true);
             }
 
             for (int64_t row_begin = 0; row_begin < ne01; row_begin += rows_per_tile) {
@@ -157,44 +209,59 @@ static void ggml_cuda_out_prod_lowp(
                 const char * src0_tile = src0_batch + row_begin * nb01;
                 const char * src1_tile = src1_batch + row_begin * nb11;
                 const compute_t * src0_data;
+                const compute_t * src1_data;
                 if (convert_src0) {
                     if (contiguous_quantized_src0) {
                         to_compute(src0_tile, src0_temp, ne00 * n_rows, stream);
                     } else {
-                        to_compute_nc(src0_tile, src0_temp, ne00, n_rows, 1, 1, nb01 / ggml_type_size(src0->type), 0, 0, stream);
+                        to_compute_nc(src0_tile, src0_temp, ne00, n_rows, 1, 1,
+                            nb01 / ggml_type_size(src0->type), 0, 0, stream);
                     }
                     src0_data = src0_temp;
                 } else {
                     src0_data = (const compute_t *) src0_tile;
                 }
 
-                const int64_t src1_elements = ne10 * n_rows;
-                out_prod_convert_src1_tile<<<
-                    (src1_elements + threads - 1) / threads, threads, 0, stream>>>(
-                        src1_tile, src1_temp, ne10, n_rows, nb10, nb11,
-                        std::is_same_v<compute_t, half> ? scales.ptr : nullptr);
-                CUDA_CHECK(cudaGetLastError());
+                if (convert_src1) {
+                    if constexpr (std::is_same_v<compute_t, half>) {
+                        ggml_tensor src1_tile_view = *src1;
+                        src1_tile_view.ne[1] = n_rows;
+                        src1_tile_view.ne[2] = 1;
+                        src1_tile_view.ne[3] = 1;
+                        src1_tile_view.data = const_cast<char *>(src1_tile);
+                        ggml_cuda_f16_scale_convert(&src1_tile_view, (half *) src1_temp, scales.ptr, stream);
+                    } else {
+                        const int64_t src1_elements = ne10 * n_rows;
+                        out_prod_convert_src1_tile<<<
+                            (src1_elements + threads - 1) / threads, threads, 0, stream>>>(
+                                src1_tile, src1_temp, ne10, n_rows, nb10, nb11);
+                        CUDA_CHECK(cudaGetLastError());
+                    }
+                    src1_data = src1_temp;
+                } else {
+                    src1_data = (const compute_t *) src1_tile;
+                }
 
                 const bool overwrite = row_begin == 0 && !accumulate;
                 const float beta = overwrite ? 0.0f : 1.0f;
                 if constexpr (std::is_same_v<compute_t, float>) {
-                    CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                    CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_N, src1_cublas_op,
                         static_cast<int>(ne00), static_cast<int>(ne10), static_cast<int>(n_rows),
                         &alpha, src0_data, static_cast<int>(lda),
-                                src1_temp, static_cast<int>(ne10),
+                                src1_data, static_cast<int>(ldb),
                         &beta, dst_batch, static_cast<int>(ldc)));
                 } else if constexpr (std::is_same_v<compute_t, half>) {
                     CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
                         static_cast<int>(ne00), static_cast<int>(ne10), static_cast<int>(n_rows),
                         scales.ptr + 1, src0_data, data_type, static_cast<int>(lda),
-                                        src1_temp, data_type, static_cast<int>(ne10),
-                        scales.ptr + (overwrite ? 2 : 3), dst_batch, CUDA_R_32F, static_cast<int>(ldc),
+                                        src1_data, data_type, static_cast<int>(ldb),
+                        scales.ptr + (overwrite ? 3 : 2), dst_batch, CUDA_R_32F, static_cast<int>(ldc),
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                 } else {
                     CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
                         static_cast<int>(ne00), static_cast<int>(ne10), static_cast<int>(n_rows),
                         &alpha, src0_data, data_type, static_cast<int>(lda),
-                                src1_temp, data_type, static_cast<int>(ne10),
+                                src1_data, data_type, static_cast<int>(ldb),
                         &beta, dst_batch, CUDA_R_32F, static_cast<int>(ldc),
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                 }
@@ -811,4 +878,26 @@ void ggml_cuda_out_prod_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     ggml_cuda_out_prod_id_per_expert<float>(ctx, src0, src1, dst,
         route_indices.ptr, expert_ranges_host, max_expert_tokens, CUDA_R_32F, nullptr);
+}
+
+static __global__ void k_compute_out_prod_ptrs(
+        const float * src0_d, const float * src1_d, float * dst_d,
+        const float ** ptrs_a, const float ** ptrs_b, float ** ptrs_c,
+        const int64_t ne2, const int64_t ne3,
+        const int64_t dps2, const int64_t dps3,
+        const size_t s02, const size_t s03,
+        const size_t s12, const size_t s13,
+        const size_t s2, const size_t s3) {
+    const int64_t i2 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t i3 = blockIdx.y * blockDim.y + threadIdx.y;
+
+    if (i2 >= ne2 || i3 >= ne3) {
+        return;
+    }
+
+    const int64_t idx = i3 * ne2 + i2;
+
+    ptrs_a[idx] = src0_d + (i3 / dps3) * s03 + (i2 / dps2) * s02;
+    ptrs_b[idx] = src1_d +  i3          * s13 +  i2          * s12;
+    ptrs_c[idx] = dst_d  +  i3          * s3  +  i2          * s2;
 }
