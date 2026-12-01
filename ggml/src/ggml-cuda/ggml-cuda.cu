@@ -2583,12 +2583,38 @@ static __global__ void ggml_cuda_fused_linear_ce_logits_to_grad_kernel(
         row_weight * token_grad[token] * derivative;
 }
 
-static __global__ void ggml_cuda_fused_linear_ce_accumulate_kernel(
-        const float * partial,
-        float * total,
-        int64_t n_elements) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_elements) total[i] += partial[i];
+static void ggml_cuda_fused_linear_ce_make_tiles(
+        const ggml_tensor * weight,
+        const ggml_tensor * input,
+        const ggml_tensor * op,
+        const int64_t vocab_start,
+        const int64_t n_vocab_tile,
+        float * logits,
+        ggml_tensor & weight_tile,
+        ggml_tensor & logits_tile) {
+    weight_tile = *weight;
+    weight_tile.ne[1] = n_vocab_tile;
+    weight_tile.ne[2] = 1;
+    weight_tile.ne[3] = 1;
+    weight_tile.data = (char *) weight->data + vocab_start * weight->nb[1];
+    weight_tile.view_src = const_cast<ggml_tensor *>(weight);
+    weight_tile.view_offs = (size_t) vocab_start * weight->nb[1];
+
+    logits_tile = {};
+    logits_tile.type = GGML_TYPE_F32;
+    logits_tile.op = GGML_OP_MUL_MAT;
+    logits_tile.src[0] = &weight_tile;
+    logits_tile.src[1] = const_cast<ggml_tensor *>(input);
+    memcpy(logits_tile.op_params, op->op_params, sizeof(logits_tile.op_params));
+    logits_tile.ne[0] = n_vocab_tile;
+    logits_tile.ne[1] = input->ne[1];
+    logits_tile.ne[2] = 1;
+    logits_tile.ne[3] = 1;
+    logits_tile.nb[0] = sizeof(float);
+    logits_tile.nb[1] = (size_t) n_vocab_tile * sizeof(float);
+    logits_tile.nb[2] = logits_tile.nb[1] * (size_t) input->ne[1];
+    logits_tile.nb[3] = logits_tile.nb[2];
+    logits_tile.data = logits;
 }
 
 static void ggml_cuda_fused_linear_cross_entropy(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -2618,29 +2644,10 @@ static void ggml_cuda_fused_linear_cross_entropy(ggml_backend_cuda_context & ctx
     for (int64_t vocab_start = 0; vocab_start < n_vocab; vocab_start += vocab_chunk) {
         const int64_t n_vocab_tile = std::min(vocab_chunk, n_vocab - vocab_start);
 
-        ggml_tensor weight_tile = *weight;
-        weight_tile.ne[1] = n_vocab_tile;
-        weight_tile.ne[2] = 1;
-        weight_tile.ne[3] = 1;
-        weight_tile.data = (char *) weight->data + vocab_start * weight->nb[1];
-        weight_tile.view_src = const_cast<ggml_tensor *>(weight);
-        weight_tile.view_offs = (size_t) vocab_start * weight->nb[1];
-
-        ggml_tensor logits_tile = {};
-        logits_tile.type = GGML_TYPE_F32;
-        logits_tile.op = GGML_OP_MUL_MAT;
-        logits_tile.src[0] = &weight_tile;
-        logits_tile.src[1] = const_cast<ggml_tensor *>(input);
-        memcpy(logits_tile.op_params, dst->op_params, sizeof(logits_tile.op_params));
-        logits_tile.ne[0] = n_vocab_tile;
-        logits_tile.ne[1] = n_tokens;
-        logits_tile.ne[2] = 1;
-        logits_tile.ne[3] = 1;
-        logits_tile.nb[0] = sizeof(float);
-        logits_tile.nb[1] = (size_t) n_vocab_tile * sizeof(float);
-        logits_tile.nb[2] = logits_tile.nb[1] * (size_t) n_tokens;
-        logits_tile.nb[3] = logits_tile.nb[2];
-        logits_tile.data = logits.ptr;
+        ggml_tensor weight_tile;
+        ggml_tensor logits_tile;
+        ggml_cuda_fused_linear_ce_make_tiles(
+            weight, input, dst, vocab_start, n_vocab_tile, logits.ptr, weight_tile, logits_tile);
 
         ggml_cuda_mul_mat(ctx, &weight_tile, input, &logits_tile);
         const int blocks = (int) n_tokens;
@@ -2676,36 +2683,15 @@ static void ggml_cuda_fused_linear_cross_entropy_back(ggml_backend_cuda_context 
     GGML_ASSERT(vocab_chunk > 0);
 
     ggml_cuda_pool_alloc<float> logits(ctx.pool(), (size_t) vocab_chunk * (size_t) n_tokens);
-    ggml_cuda_pool_alloc<float> grad_input_tile(ctx.pool(), (size_t) n_embd * (size_t) n_tokens);
     const cudaStream_t stream = ctx.stream();
-    CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
 
     for (int64_t vocab_start = 0; vocab_start < n_vocab; vocab_start += vocab_chunk) {
         const int64_t n_vocab_tile = std::min(vocab_chunk, n_vocab - vocab_start);
 
-        ggml_tensor weight_tile = *weight;
-        weight_tile.ne[1] = n_vocab_tile;
-        weight_tile.ne[2] = 1;
-        weight_tile.ne[3] = 1;
-        weight_tile.data = (char *) weight->data + vocab_start * weight->nb[1];
-        weight_tile.view_src = const_cast<ggml_tensor *>(weight);
-        weight_tile.view_offs = (size_t) vocab_start * weight->nb[1];
-
-        ggml_tensor logits_tile = {};
-        logits_tile.type = GGML_TYPE_F32;
-        logits_tile.op = GGML_OP_MUL_MAT;
-        logits_tile.src[0] = &weight_tile;
-        logits_tile.src[1] = const_cast<ggml_tensor *>(input);
-        memcpy(logits_tile.op_params, dst->op_params, sizeof(logits_tile.op_params));
-        logits_tile.ne[0] = n_vocab_tile;
-        logits_tile.ne[1] = n_tokens;
-        logits_tile.ne[2] = 1;
-        logits_tile.ne[3] = 1;
-        logits_tile.nb[0] = sizeof(float);
-        logits_tile.nb[1] = (size_t) n_vocab_tile * sizeof(float);
-        logits_tile.nb[2] = logits_tile.nb[1] * (size_t) n_tokens;
-        logits_tile.nb[3] = logits_tile.nb[2];
-        logits_tile.data = logits.ptr;
+        ggml_tensor weight_tile;
+        ggml_tensor logits_tile;
+        ggml_cuda_fused_linear_ce_make_tiles(
+            weight, input, dst, vocab_start, n_vocab_tile, logits.ptr, weight_tile, logits_tile);
 
         ggml_cuda_mul_mat(ctx, &weight_tile, input, &logits_tile);
         const int64_t n_logits = n_vocab_tile * n_tokens;
@@ -2746,14 +2732,9 @@ static void ggml_cuda_fused_linear_cross_entropy_back(ggml_backend_cuda_context 
         grad_input_desc.nb[1] = (size_t) n_embd * sizeof(float);
         grad_input_desc.nb[2] = grad_input_desc.nb[1] * (size_t) n_tokens;
         grad_input_desc.nb[3] = grad_input_desc.nb[2];
-        grad_input_desc.data = grad_input_tile.ptr;
+        grad_input_desc.data = dst->data;
 
-        ggml_cuda_out_prod(ctx, &grad_input_desc);
-        const int64_t n_input_grad = n_embd * n_tokens;
-        const int accum_blocks = (int) ((n_input_grad + 255) / 256);
-        ggml_cuda_fused_linear_ce_accumulate_kernel<<<accum_blocks, 256, 0, stream>>>(
-            grad_input_tile.ptr, (float *) dst->data, n_input_grad);
-        CUDA_CHECK(cudaGetLastError());
+        ggml_cuda_out_prod(ctx, &grad_input_desc, vocab_start != 0);
     }
 }
 

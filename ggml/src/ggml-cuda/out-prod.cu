@@ -65,7 +65,8 @@ static __global__ void out_prod_convert_src1_tile(
 
 template<typename compute_t>
 static void ggml_cuda_out_prod_lowp(
-        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const cudaDataType_t data_type) {
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const cudaDataType_t data_type,
+        const bool accumulate) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
@@ -174,7 +175,8 @@ static void ggml_cuda_out_prod_lowp(
                         std::is_same_v<compute_t, half> ? scales.ptr : nullptr);
                 CUDA_CHECK(cudaGetLastError());
 
-                const float beta = row_begin == 0 ? 0.0f : 1.0f;
+                const bool overwrite = row_begin == 0 && !accumulate;
+                const float beta = overwrite ? 0.0f : 1.0f;
                 if constexpr (std::is_same_v<compute_t, float>) {
                     CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_T,
                         static_cast<int>(ne00), static_cast<int>(ne10), static_cast<int>(n_rows),
@@ -186,7 +188,7 @@ static void ggml_cuda_out_prod_lowp(
                         static_cast<int>(ne00), static_cast<int>(ne10), static_cast<int>(n_rows),
                         scales.ptr + 1, src0_data, data_type, static_cast<int>(lda),
                                         src1_temp, data_type, static_cast<int>(ne10),
-                        scales.ptr + (row_begin == 0 ? 2 : 3), dst_batch, CUDA_R_32F, static_cast<int>(ldc),
+                        scales.ptr + (overwrite ? 2 : 3), dst_batch, CUDA_R_32F, static_cast<int>(ldc),
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                 } else {
                     CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
@@ -205,41 +207,41 @@ static void ggml_cuda_out_prod_lowp(
     }
 }
 
-void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool accumulate) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_prec precision = ggml_prec_get_src(dst, 1);
 
     if (precision == GGML_PREC_F32) {
-        ggml_cuda_out_prod_lowp<float>(ctx, dst, CUDA_R_32F);
+        ggml_cuda_out_prod_lowp<float>(ctx, dst, CUDA_R_32F, accumulate);
         return;
     }
     if (precision == GGML_PREC_F16) {
         if (fast_fp16_hardware_available(ggml_cuda_info().devices[ctx.device].cc)) {
-            ggml_cuda_out_prod_lowp<half>(ctx, dst, CUDA_R_16F);
+            ggml_cuda_out_prod_lowp<half>(ctx, dst, CUDA_R_16F, accumulate);
         } else {
-            ggml_cuda_out_prod_lowp<float>(ctx, dst, CUDA_R_32F);
+            ggml_cuda_out_prod_lowp<float>(ctx, dst, CUDA_R_32F, accumulate);
         }
         return;
     }
     if (precision == GGML_PREC_BF16) {
         if (fast_bf16_hardware_available(ggml_cuda_info().devices[ctx.device].cc)) {
-            ggml_cuda_out_prod_lowp<nv_bfloat16>(ctx, dst, CUDA_R_16BF);
+            ggml_cuda_out_prod_lowp<nv_bfloat16>(ctx, dst, CUDA_R_16BF, accumulate);
         } else {
-            ggml_cuda_out_prod_lowp<float>(ctx, dst, CUDA_R_32F);
+            ggml_cuda_out_prod_lowp<float>(ctx, dst, CUDA_R_32F, accumulate);
         }
         return;
     }
 
     if (src0->type == GGML_TYPE_BF16) {
-        ggml_cuda_out_prod_lowp<nv_bfloat16>(ctx, dst, CUDA_R_16BF);
+        ggml_cuda_out_prod_lowp<nv_bfloat16>(ctx, dst, CUDA_R_16BF, accumulate);
         return;
     }
     if (src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) {
-        ggml_cuda_out_prod_lowp<half>(ctx, dst, CUDA_R_16F);
+        ggml_cuda_out_prod_lowp<half>(ctx, dst, CUDA_R_16F, accumulate);
         return;
     }
 
-    ggml_cuda_out_prod_lowp<float>(ctx, dst, CUDA_R_32F);
+    ggml_cuda_out_prod_lowp<float>(ctx, dst, CUDA_R_32F, accumulate);
 }
 
 template<typename src_t, typename lowp_t>
