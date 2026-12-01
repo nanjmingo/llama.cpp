@@ -311,31 +311,8 @@ void ggml_cuda_launch_mm_ids_helper(
     }
 }
 
-static __global__ void mul_mat_id_back_gather_kernel(
-        const float * __restrict__ grad,
-        const int32_t * __restrict__ pairs,
-        float * __restrict__ gathered,
-        const int64_t output_dim,
-        const int64_t n_used,
-        const int64_t grad_nb0,
-        const int64_t grad_nb1,
-        const int64_t grad_nb2) {
-    const int64_t route_idx = blockIdx.y;
-    const int64_t route = pairs[route_idx];
-    const int64_t used = route % n_used;
-    const int64_t token = route / n_used;
-
-    const float * grad_route = grad + used * grad_nb1 + token * grad_nb2;
-    float * gathered_route = gathered + route_idx * output_dim;
-
-    for (int64_t row = blockIdx.x * blockDim.x + threadIdx.x;
-         row < output_dim; row += gridDim.x * blockDim.x) {
-        gathered_route[row] = grad_route[row * grad_nb0];
-    }
-}
-
 template<typename dst_t>
-static __global__ void mul_mat_id_back_gather_lowp_kernel(
+static __global__ void mul_mat_id_back_gather_kernel(
         const float * __restrict__ grad,
         const int32_t * __restrict__ pairs,
         dst_t * __restrict__ gathered,
@@ -358,14 +335,14 @@ static __global__ void mul_mat_id_back_gather_lowp_kernel(
          row < chunk_dim; row += gridDim.x * blockDim.x) {
         float value = grad_route[(output_offset + row) * grad_nb0];
         if constexpr (std::is_same_v<dst_t, half>) {
-            value *= *scale;
+            value *= scale == nullptr ? 1.0f : *scale;
         }
         gathered_route[row] = ggml_cuda_cast<dst_t>(value);
     }
 }
 
 template<typename dst_t>
-static void mul_mat_id_back_gather_lowp(
+static void mul_mat_id_back_gather(
         const float * grad,
         const int32_t * pairs,
         dst_t * gathered,
@@ -379,7 +356,7 @@ static void mul_mat_id_back_gather_lowp(
         const float * scale,
         cudaStream_t stream) {
     const dim3 grid((chunk_dim + 255) / 256, route_count, 1);
-    mul_mat_id_back_gather_lowp_kernel<<<grid, 256, 0, stream>>>(
+    mul_mat_id_back_gather_kernel<<<grid, 256, 0, stream>>>(
         grad, pairs, gathered, output_offset, chunk_dim, n_used,
         grad_nb0, grad_nb1, grad_nb2, scale);
     CUDA_CHECK(cudaGetLastError());
@@ -410,14 +387,186 @@ static __global__ void mul_mat_id_back_scatter_store_kernel(
 }
 
 
-template<typename lowp_t>
-static __global__ void mul_mat_id_back_convert_weights_f32_kernel(
-        const float * src, lowp_t * dst, const int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) {
+template<typename compute_t>
+static to_t_cuda_t<compute_t> mul_mat_id_back_get_converter(const ggml_type type) {
+    if constexpr (std::is_same_v<compute_t, half>) {
+        return ggml_get_to_fp16_cuda(type);
+    } else if constexpr (std::is_same_v<compute_t, nv_bfloat16>) {
+        return ggml_get_to_bf16_cuda(type);
+    } else {
+        return ggml_get_to_fp32_cuda(type);
+    }
+}
+
+template<typename compute_t>
+static void mul_mat_id_back_convert_weights(
+        const void * src,
+        compute_t * dst,
+        float * staging_f32,
+        const int64_t n,
+        const to_t_cuda_t<compute_t> convert_src,
+        const to_fp32_cuda_t convert_src_f32,
+        cudaStream_t stream) {
+    if (convert_src != nullptr) {
+        convert_src(src, dst, n, stream);
         return;
     }
-    dst[i] = ggml_cuda_cast<lowp_t>(src[i]);
+
+    GGML_ASSERT(staging_f32 != nullptr && convert_src_f32 != nullptr);
+    convert_src_f32(src, staging_f32, n, stream);
+    const to_t_cuda_t<compute_t> convert_f32 = mul_mat_id_back_get_converter<compute_t>(GGML_TYPE_F32);
+    GGML_ASSERT(convert_f32 != nullptr);
+    convert_f32(staging_f32, dst, n, stream);
+}
+
+template<typename compute_t>
+static void mul_mat_id_back_gemm(
+        cublasHandle_t handle,
+        const int m, const int n, const int k,
+        const float * alpha,
+        const compute_t * weights, const int lda,
+        const compute_t * gathered, const int ldb,
+        const float * beta,
+        float * dst, const int ldc,
+        const cudaDataType_t data_type) {
+    if constexpr (std::is_same_v<compute_t, float>) {
+        CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+            m, n, k, alpha, weights, lda, gathered, ldb, beta, dst, ldc));
+    } else {
+        CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+            m, n, k,
+            alpha, weights, data_type, lda,
+                   gathered, data_type, ldb,
+            beta, dst, CUDA_R_32F, ldc,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+}
+
+template<typename compute_t>
+static void mul_mat_id_back_compute(
+        const ggml_tensor * as,
+        const std::vector<std::vector<ggml_cuda_mm_id_tile_spec>> & expert_tiles,
+        const std::vector<int32_t> & offsets,
+        const int32_t * pairs,
+        const float * grad_ptr,
+        float * dst_ptr,
+        const int64_t input_dim,
+        const int64_t output_dim,
+        const int64_t n_used,
+        const int64_t n_slots,
+        const int64_t weight_chunk_capacity,
+        const int64_t grad_nb0,
+        const int64_t grad_nb1,
+        const int64_t grad_nb2,
+        const int64_t dst_nb1,
+        const int64_t dst_nb2,
+        const to_t_cuda_t<compute_t> convert_weights,
+        const to_fp32_cuda_t convert_weights_f32,
+        compute_t * weights_temp,
+        float * weights_f32_temp,
+        compute_t * gathered,
+        float * input_gradient,
+        const float * gather_scale,
+        const float * scatter_scale,
+        const cudaDataType_t data_type,
+        cublasHandle_t handle,
+        cudaStream_t stream) {
+    constexpr ggml_type compute_weight_type = std::is_same_v<compute_t, half> ? GGML_TYPE_F16 :
+        std::is_same_v<compute_t, nv_bfloat16> ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+    const float alpha = 1.0f;
+    const float beta_zero = 0.0f;
+    const float beta_one = 1.0f;
+
+    for (size_t expert = 0; expert < expert_tiles.size(); ++expert) {
+        const int64_t route_begin = offsets[expert];
+        const int64_t route_end = offsets[expert + 1];
+        if (route_begin == route_end) {
+            continue;
+        }
+
+        const char * expert_weights = (const char *) as->data + expert * as->nb[2];
+        const bool cache_full_weights = expert_tiles[expert].size() > 1 &&
+            weight_chunk_capacity == output_dim && ggml_is_contiguous(as) &&
+            as->type != compute_weight_type;
+        const compute_t * cached_weights = nullptr;
+        if (cache_full_weights) {
+            mul_mat_id_back_convert_weights<compute_t>(
+                expert_weights, weights_temp, weights_f32_temp, input_dim * output_dim,
+                convert_weights, convert_weights_f32, stream);
+            cached_weights = weights_temp;
+        }
+
+        for (const ggml_cuda_mm_id_tile_spec & route_tile : expert_tiles[expert]) {
+            const int64_t tile_route_begin = route_tile.col_low;
+            const int64_t route_count = route_tile.col_high - route_tile.col_low;
+            const int32_t * route_pairs = pairs + tile_route_begin;
+
+            if constexpr (std::is_same_v<compute_t, float>) {
+                mul_mat_id_back_gather(
+                    grad_ptr, route_pairs, gathered, 0, output_dim, route_count, n_used,
+                    grad_nb0, grad_nb1, grad_nb2, nullptr, stream);
+
+                if (as->type == GGML_TYPE_F32) {
+                    mul_mat_id_back_gemm(
+                        handle, static_cast<int>(input_dim), static_cast<int>(route_count),
+                        static_cast<int>(output_dim), &alpha,
+                        (const float *) expert_weights, static_cast<int>(input_dim),
+                        gathered, static_cast<int>(output_dim), &beta_zero,
+                        input_gradient, static_cast<int>(input_dim), data_type);
+                    const dim3 scatter_grid((input_dim + 255) / 256, route_count, 1);
+                    mul_mat_id_back_scatter_store_kernel<<<scatter_grid, 256, 0, stream>>>(
+                        input_gradient, route_pairs, dst_ptr, input_dim, n_used, n_slots,
+                        dst_nb1, dst_nb2, nullptr);
+                    CUDA_CHECK(cudaGetLastError());
+                    continue;
+                }
+            }
+
+            for (int64_t output_offset = 0; output_offset < output_dim; output_offset += weight_chunk_capacity) {
+                const int64_t chunk_dim = std::min(weight_chunk_capacity, output_dim - output_offset);
+                const char * weight_chunk = expert_weights + output_offset * as->nb[1];
+                const float * beta = output_offset == 0 ? &beta_zero : &beta_one;
+
+                const compute_t * gathered_chunk;
+                int gathered_lda;
+                if constexpr (std::is_same_v<compute_t, float>) {
+                    gathered_chunk = gathered + output_offset;
+                    gathered_lda = static_cast<int>(output_dim);
+                } else {
+                    mul_mat_id_back_gather(
+                        grad_ptr, route_pairs, gathered, output_offset, chunk_dim, route_count, n_used,
+                        grad_nb0, grad_nb1, grad_nb2, gather_scale, stream);
+                    gathered_chunk = gathered;
+                    gathered_lda = static_cast<int>(chunk_dim);
+                }
+
+                const compute_t * weights;
+                if (as->type == compute_weight_type) {
+                    weights = (const compute_t *) weight_chunk;
+                } else if (cached_weights != nullptr) {
+                    weights = cached_weights + output_offset * input_dim;
+                } else {
+                    const int64_t n_weights = input_dim * chunk_dim;
+                    mul_mat_id_back_convert_weights<compute_t>(
+                        weight_chunk, weights_temp, weights_f32_temp, n_weights,
+                        convert_weights, convert_weights_f32, stream);
+                    weights = weights_temp;
+                }
+
+                mul_mat_id_back_gemm(
+                    handle, static_cast<int>(input_dim), static_cast<int>(route_count),
+                    static_cast<int>(chunk_dim), &alpha, weights, static_cast<int>(input_dim),
+                    gathered_chunk, gathered_lda, beta, input_gradient,
+                    static_cast<int>(input_dim), data_type);
+            }
+
+            const dim3 scatter_grid((input_dim + 255) / 256, route_count, 1);
+            mul_mat_id_back_scatter_store_kernel<<<scatter_grid, 256, 0, stream>>>(
+                input_gradient, route_pairs, dst_ptr, input_dim, n_used, n_slots,
+                dst_nb1, dst_nb2, scatter_scale);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
 }
 
 void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -507,67 +656,18 @@ void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), n_tile_specs);
 
     const int si1 = static_cast<int>(ids->nb[1] / sizeof(int32_t));
-    CUDA_CHECK(cudaMemsetAsync(tile_spec.ptr, 0xFF,
-        n_tile_specs * sizeof(ggml_cuda_mm_id_tile_spec), stream));
-    ggml_cuda_launch_mm_ids_helper(
-        ids_ptr,
-        ids_src.ptr,
-        pairs.ptr,
-        tile_spec.ptr,
-        static_cast<int>(n_experts),
-        static_cast<int>(n_tokens),
-        static_cast<int>(n_used),
-        static_cast<int>(n_used),
-        static_cast<int>(max_batch_routes),
-        si1,
-        static_cast<int>(n_used),
-        false,
-        stream);
-    CUDA_CHECK(cudaGetLastError());
-
-    std::vector<ggml_cuda_mm_id_tile_spec> tile_spec_host(n_tile_specs);
-    CUDA_CHECK(cudaMemcpyAsync(tile_spec_host.data(), tile_spec.ptr,
-        tile_spec_host.size() * sizeof(ggml_cuda_mm_id_tile_spec), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    std::vector<std::vector<ggml_cuda_mm_id_tile_spec>> expert_tiles(static_cast<size_t>(n_experts));
-    std::vector<int32_t> expert_begin(static_cast<size_t>(n_experts), std::numeric_limits<int32_t>::max());
-    std::vector<int32_t> expert_end(static_cast<size_t>(n_experts), 0);
-    for (const ggml_cuda_mm_id_tile_spec & spec : tile_spec_host) {
-        if (spec.expert < 0) {
-            continue;
-        }
-        GGML_ASSERT(spec.expert < n_experts);
-        const size_t expert = static_cast<size_t>(spec.expert);
-        expert_begin[expert] = std::min(expert_begin[expert], spec.col_low);
-        expert_end[expert] = std::max(expert_end[expert], spec.col_high);
-        if (spec.col_high > spec.col_low) {
-            expert_tiles[expert].push_back(spec);
-        }
-    }
-
-    std::vector<int32_t> offsets_host(static_cast<size_t>(n_experts + 1), 0);
-    for (int64_t expert = 0; expert < n_experts; ++expert) {
-        const size_t e = static_cast<size_t>(expert);
-        const int32_t begin = expert_begin[e] == std::numeric_limits<int32_t>::max()
-            ? offsets_host[e] : expert_begin[e];
-        const int32_t end = expert_begin[e] == std::numeric_limits<int32_t>::max()
-            ? begin : expert_end[e];
-        GGML_ASSERT(begin == offsets_host[e]);
-        offsets_host[e + 1] = end;
-
-        auto & tiles = expert_tiles[e];
-        std::sort(tiles.begin(), tiles.end(), [](const auto & a, const auto & b) {
-            return a.col_low < b.col_low;
-        });
-        int32_t next_route = begin;
+    std::vector<std::vector<ggml_cuda_mm_id_tile_spec>> expert_tiles;
+    std::vector<int32_t> offsets_host;
+    ggml_cuda_launch_and_collect_mm_id_expert_ranges(
+        ids_ptr, ids_src.ptr, pairs.ptr, tile_spec.ptr, n_tile_specs,
+        static_cast<int>(n_experts), static_cast<int>(n_tokens),
+        static_cast<int>(n_used), static_cast<int>(n_used),
+        static_cast<int>(max_batch_routes), si1, static_cast<int>(n_used),
+        false, false, stream, nullptr, expert_tiles, offsets_host);
+    for (const auto & tiles : expert_tiles) {
         for (const ggml_cuda_mm_id_tile_spec & tile : tiles) {
-            GGML_ASSERT(tile.col_low == next_route);
-            GGML_ASSERT(tile.col_high > tile.col_low);
             GGML_ASSERT(tile.col_high - tile.col_low <= max_batch_routes);
-            next_route = tile.col_high;
         }
-        GGML_ASSERT(next_route == end);
     }
 
     const int64_t n_active_routes = offsets_host.back();
@@ -625,9 +725,6 @@ void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
     cublasHandle_t handle = ctx.cublas_handle();
     CUBLAS_CHECK(cublasSetStream(handle, stream));
-    const float alpha = 1.0f;
-    const float beta_zero = 0.0f;
-    const float beta_one = 1.0f;
 
     const int64_t grad_nb0 = grad->nb[0] / sizeof(float);
     const int64_t grad_nb1 = grad->nb[1] / sizeof(float);
@@ -635,170 +732,114 @@ void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int64_t dst_nb1 = dst->nb[1] / sizeof(float);
     const int64_t dst_nb2 = dst->nb[2] / sizeof(float);
 
-    for (int64_t expert = 0; expert < n_experts; ++expert) {
-        const int64_t route_begin = offsets_host[static_cast<size_t>(expert)];
-        const int64_t route_end = offsets_host[static_cast<size_t>(expert + 1)];
-        const int64_t expert_routes = route_end - route_begin;
-        if (expert_routes == 0) {
+    if (use_fp16) {
+        mul_mat_id_back_compute<half>(
+            as, expert_tiles, offsets_host, pairs.ptr, grad_ptr, dst_ptr,
+            input_dim, output_dim, n_used, n_slots, weight_chunk_capacity,
+            grad_nb0, grad_nb1, grad_nb2, dst_nb1, dst_nb2,
+            to_fp16, to_fp32, weights_f16.ptr, weights_f32.ptr,
+            gathered_f16.ptr, input_gradient.ptr, grad_scales.ptr, grad_scales.ptr + 1,
+            CUDA_R_16F, handle, stream);
+    } else if (use_bf16) {
+        mul_mat_id_back_compute<nv_bfloat16>(
+            as, expert_tiles, offsets_host, pairs.ptr, grad_ptr, dst_ptr,
+            input_dim, output_dim, n_used, n_slots, weight_chunk_capacity,
+            grad_nb0, grad_nb1, grad_nb2, dst_nb1, dst_nb2,
+            to_bf16, to_fp32, weights_bf16.ptr, weights_f32.ptr,
+            gathered_bf16.ptr, input_gradient.ptr, nullptr, nullptr,
+            CUDA_R_16BF, handle, stream);
+    } else {
+        mul_mat_id_back_compute<float>(
+            as, expert_tiles, offsets_host, pairs.ptr, grad_ptr, dst_ptr,
+            input_dim, output_dim, n_used, n_slots, weight_chunk_capacity,
+            grad_nb0, grad_nb1, grad_nb2, dst_nb1, dst_nb2,
+            to_fp32, to_fp32, weights_f32.ptr, weights_f32.ptr,
+            gathered.ptr, input_gradient.ptr, nullptr, nullptr,
+            CUDA_R_32F, handle, stream);
+    }
+}
+
+static void ggml_cuda_collect_mm_id_expert_ranges(
+        const std::vector<ggml_cuda_mm_id_tile_spec> & tile_specs,
+        const int n_experts, const bool require_all_experts,
+        std::vector<ggml_cuda_mm_id_tile_spec> * expert_ranges,
+        std::vector<std::vector<ggml_cuda_mm_id_tile_spec>> & expert_tiles,
+        std::vector<int32_t> & expert_offsets) {
+    if (expert_ranges != nullptr) {
+        expert_ranges->resize(static_cast<size_t>(n_experts));
+    }
+    expert_tiles.assign(static_cast<size_t>(n_experts), {});
+
+    std::vector<int32_t> expert_begin(static_cast<size_t>(n_experts), std::numeric_limits<int32_t>::max());
+    std::vector<int32_t> expert_end(static_cast<size_t>(n_experts), 0);
+    std::vector<bool> expert_found(static_cast<size_t>(n_experts), false);
+
+    for (const ggml_cuda_mm_id_tile_spec & spec : tile_specs) {
+        if (spec.expert < 0) {
             continue;
         }
-
-        const char * expert_weights = (const char *) as->data + expert * as->nb[2];
-        const float * weights_ptr = as->type == GGML_TYPE_F32 ? (const float *) expert_weights : nullptr;
-
-        const ggml_type compute_weight_type = use_fp16 ? GGML_TYPE_F16 :
-            use_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F32;
-        const bool cache_full_weights = expert_tiles[static_cast<size_t>(expert)].size() > 1 &&
-            weight_chunk_capacity == output_dim && ggml_is_contiguous(as) &&
-            as->type != compute_weight_type;
-        const half * cached_weights_f16 = nullptr;
-        const nv_bfloat16 * cached_weights_bf16 = nullptr;
-        const float * cached_weights_f32 = nullptr;
-        if (cache_full_weights) {
-            const int64_t n_weights = input_dim * output_dim;
-            if (use_fp16) {
-                if (to_fp16 != nullptr) {
-                    to_fp16(expert_weights, weights_f16.ptr, n_weights, stream);
-                } else {
-                    GGML_ASSERT(to_fp32 != nullptr);
-                    to_fp32(expert_weights, weights_f32.ptr, n_weights, stream);
-                    const int threads = 256;
-                    mul_mat_id_back_convert_weights_f32_kernel<half><<<(n_weights + threads - 1) / threads, threads, 0, stream>>>(
-                        weights_f32.ptr, weights_f16.ptr, n_weights);
-                    CUDA_CHECK(cudaGetLastError());
-                }
-                cached_weights_f16 = weights_f16.ptr;
-            } else if (use_bf16) {
-                if (to_bf16 != nullptr) {
-                    to_bf16(expert_weights, weights_bf16.ptr, n_weights, stream);
-                } else {
-                    GGML_ASSERT(to_fp32 != nullptr);
-                    to_fp32(expert_weights, weights_f32.ptr, n_weights, stream);
-                    const int threads = 256;
-                    mul_mat_id_back_convert_weights_f32_kernel<nv_bfloat16><<<(n_weights + threads - 1) / threads, threads, 0, stream>>>(
-                        weights_f32.ptr, weights_bf16.ptr, n_weights);
-                    CUDA_CHECK(cudaGetLastError());
-                }
-                cached_weights_bf16 = weights_bf16.ptr;
-            } else {
-                to_fp32(expert_weights, weights_f32.ptr, n_weights, stream);
-                cached_weights_f32 = weights_f32.ptr;
-            }
-        }
-
-        for (const ggml_cuda_mm_id_tile_spec & route_tile : expert_tiles[static_cast<size_t>(expert)]) {
-            const int64_t tile_route_begin = route_tile.col_low;
-            const int64_t route_count = route_tile.col_high - route_tile.col_low;
-            const int32_t * route_pairs = pairs.ptr + tile_route_begin;
-            if (use_fp32) {
-                const dim3 gather_grid((output_dim + 255) / 256, route_count, 1);
-                mul_mat_id_back_gather_kernel<<<gather_grid, 256, 0, stream>>>(
-                    grad_ptr, route_pairs, gathered.ptr, output_dim, n_used,
-                    grad_nb0, grad_nb1, grad_nb2);
-                CUDA_CHECK(cudaGetLastError());
-            }
-
-            if (as->type == GGML_TYPE_F32 && use_fp32) {
-                CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                    static_cast<int>(input_dim), static_cast<int>(route_count), static_cast<int>(output_dim),
-                    &alpha, weights_ptr, static_cast<int>(input_dim),
-                    gathered.ptr, static_cast<int>(output_dim),
-                    &beta_zero, input_gradient.ptr, static_cast<int>(input_dim)));
-            } else {
-                for (int64_t output_offset = 0; output_offset < output_dim; output_offset += weight_chunk_capacity) {
-                    const int64_t chunk_dim = std::min(weight_chunk_capacity, output_dim - output_offset);
-                    const char * weight_chunk = expert_weights + output_offset * as->nb[1];
-                    const float * beta = output_offset == 0 ? &beta_zero : &beta_one;
-
-                    if (use_fp16) {
-                        mul_mat_id_back_gather_lowp(
-                            grad_ptr, route_pairs, gathered_f16.ptr,
-                            output_offset, chunk_dim, route_count, n_used,
-                            grad_nb0, grad_nb1, grad_nb2, grad_scales.ptr, stream);
-
-                        const half * weights_f16_ptr;
-                        if (as->type == GGML_TYPE_F16) {
-                            weights_f16_ptr = (const half *) weight_chunk;
-                        } else if (cached_weights_f16 != nullptr) {
-                            weights_f16_ptr = cached_weights_f16 + output_offset * input_dim;
-                        } else {
-                            const int64_t n_weights = input_dim * chunk_dim;
-                            if (to_fp16 != nullptr) {
-                                to_fp16(weight_chunk, weights_f16.ptr, n_weights, stream);
-                            } else {
-                                GGML_ASSERT(to_fp32 != nullptr);
-                                to_fp32(weight_chunk, weights_f32.ptr, n_weights, stream);
-                                const int threads = 256;
-                                mul_mat_id_back_convert_weights_f32_kernel<half><<<(n_weights + threads - 1) / threads, threads, 0, stream>>>(
-                                    weights_f32.ptr, weights_f16.ptr, n_weights);
-                                CUDA_CHECK(cudaGetLastError());
-                            }
-                            weights_f16_ptr = weights_f16.ptr;
-                        }
-
-                        CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                            static_cast<int>(input_dim), static_cast<int>(route_count), static_cast<int>(chunk_dim),
-                            &alpha, weights_f16_ptr, CUDA_R_16F, static_cast<int>(input_dim),
-                            gathered_f16.ptr, CUDA_R_16F, static_cast<int>(chunk_dim),
-                            beta, input_gradient.ptr, CUDA_R_32F, static_cast<int>(input_dim),
-                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                    } else if (use_bf16) {
-                        mul_mat_id_back_gather_lowp(
-                            grad_ptr, route_pairs, gathered_bf16.ptr,
-                            output_offset, chunk_dim, route_count, n_used,
-                            grad_nb0, grad_nb1, grad_nb2, nullptr, stream);
-
-                        const nv_bfloat16 * weights_bf16_ptr;
-                        if (as->type == GGML_TYPE_BF16) {
-                            weights_bf16_ptr = (const nv_bfloat16 *) weight_chunk;
-                        } else if (cached_weights_bf16 != nullptr) {
-                            weights_bf16_ptr = cached_weights_bf16 + output_offset * input_dim;
-                        } else {
-                            const int64_t n_weights = input_dim * chunk_dim;
-                            if (to_bf16 != nullptr) {
-                                to_bf16(weight_chunk, weights_bf16.ptr, n_weights, stream);
-                            } else {
-                                GGML_ASSERT(to_fp32 != nullptr);
-                                to_fp32(weight_chunk, weights_f32.ptr, n_weights, stream);
-                                const int threads = 256;
-                                mul_mat_id_back_convert_weights_f32_kernel<nv_bfloat16><<<(n_weights + threads - 1) / threads, threads, 0, stream>>>(
-                                    weights_f32.ptr, weights_bf16.ptr, n_weights);
-                                CUDA_CHECK(cudaGetLastError());
-                            }
-                            weights_bf16_ptr = weights_bf16.ptr;
-                        }
-
-                        CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                            static_cast<int>(input_dim), static_cast<int>(route_count), static_cast<int>(chunk_dim),
-                            &alpha, weights_bf16_ptr, CUDA_R_16BF, static_cast<int>(input_dim),
-                            gathered_bf16.ptr, CUDA_R_16BF, static_cast<int>(chunk_dim),
-                            beta, input_gradient.ptr, CUDA_R_32F, static_cast<int>(input_dim),
-                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                    } else {
-                        const float * weights_f32_ptr;
-                        if (as->type == GGML_TYPE_F32) {
-                            weights_f32_ptr = (const float *) weight_chunk;
-                        } else if (cached_weights_f32 != nullptr) {
-                            weights_f32_ptr = cached_weights_f32 + output_offset * input_dim;
-                        } else {
-                            to_fp32(weight_chunk, weights_f32.ptr, input_dim * chunk_dim, stream);
-                            weights_f32_ptr = weights_f32.ptr;
-                        }
-
-                        CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                            static_cast<int>(input_dim), static_cast<int>(route_count), static_cast<int>(chunk_dim),
-                            &alpha, weights_f32_ptr, static_cast<int>(input_dim),
-                            gathered.ptr + output_offset, static_cast<int>(output_dim),
-                            beta, input_gradient.ptr, static_cast<int>(input_dim)));
-                    }
-                }
-            }
-
-            const dim3 scatter_grid((input_dim + 255) / 256, route_count, 1);
-            mul_mat_id_back_scatter_store_kernel<<<scatter_grid, 256, 0, stream>>>(
-                input_gradient.ptr, route_pairs, dst_ptr, input_dim, n_used, n_slots,
-                dst_nb1, dst_nb2, use_fp16 ? grad_scales.ptr + 1 : nullptr);
-            CUDA_CHECK(cudaGetLastError());
+        GGML_ASSERT(spec.expert < n_experts);
+        GGML_ASSERT(spec.col_low >= 0 && spec.col_high >= spec.col_low);
+        const size_t expert = static_cast<size_t>(spec.expert);
+        expert_found[expert] = true;
+        expert_begin[expert] = std::min(expert_begin[expert], spec.col_low);
+        expert_end[expert] = std::max(expert_end[expert], spec.col_high);
+        if (spec.col_high > spec.col_low) {
+            expert_tiles[expert].push_back(spec);
         }
     }
+
+    expert_offsets.assign(static_cast<size_t>(n_experts) + 1, 0);
+    for (int expert = 0; expert < n_experts; ++expert) {
+        const size_t e = static_cast<size_t>(expert);
+        GGML_ASSERT(!require_all_experts || expert_found[e]);
+
+        const int32_t begin = expert_found[e] ? expert_begin[e] : expert_offsets[e];
+        const int32_t end = expert_found[e] ? expert_end[e] : begin;
+        auto & tiles = expert_tiles[e];
+        std::sort(tiles.begin(), tiles.end(), [](const auto & a, const auto & b) {
+            return a.col_low < b.col_low;
+        });
+
+        int32_t next_route = begin;
+        for (const ggml_cuda_mm_id_tile_spec & tile : tiles) {
+            GGML_ASSERT(tile.col_low == next_route);
+            GGML_ASSERT(tile.col_high > tile.col_low);
+            next_route = tile.col_high;
+        }
+
+        GGML_ASSERT(begin == expert_offsets[e]);
+        GGML_ASSERT(next_route == end);
+        if (expert_ranges != nullptr) {
+            (*expert_ranges)[e] = { expert, begin, end, 0 };
+        }
+        expert_offsets[e + 1] = end;
+    }
+}
+
+void ggml_cuda_launch_and_collect_mm_id_expert_ranges(
+        const int32_t * ids, int32_t * ids_src, int32_t * ids_dst,
+        ggml_cuda_mm_id_tile_spec * tile_spec, const size_t n_tile_specs,
+        const int n_experts, const int n_tokens, const int n_expert_used,
+        const int nchannels_y, const int tile_width,
+        const int si1, const int sis1, const bool write_inverse,
+        const bool require_all_experts, cudaStream_t stream,
+        std::vector<ggml_cuda_mm_id_tile_spec> * expert_ranges,
+        std::vector<std::vector<ggml_cuda_mm_id_tile_spec>> & expert_tiles,
+        std::vector<int32_t> & expert_offsets) {
+    CUDA_CHECK(cudaMemsetAsync(tile_spec, 0xFF,
+        n_tile_specs * sizeof(ggml_cuda_mm_id_tile_spec), stream));
+    ggml_cuda_launch_mm_ids_helper(
+        ids, ids_src, ids_dst, tile_spec, n_experts, n_tokens, n_expert_used,
+        nchannels_y, tile_width, si1, sis1, write_inverse, stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    std::vector<ggml_cuda_mm_id_tile_spec> tile_specs_host(n_tile_specs);
+    CUDA_CHECK(cudaMemcpyAsync(tile_specs_host.data(), tile_spec,
+        n_tile_specs * sizeof(ggml_cuda_mm_id_tile_spec), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    ggml_cuda_collect_mm_id_expert_ranges(
+        tile_specs_host, n_experts, require_all_experts,
+        expert_ranges, expert_tiles, expert_offsets);
 }
