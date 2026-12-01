@@ -41,7 +41,8 @@ static ggml_tensor * build_attn_inp_kq_mask(
         bool force_f16 = false,
         bool use_current_kv = false) {
     const auto n_tokens = ubatch.n_tokens;
-    const auto n_kv     = cparams.training && use_current_kv ? n_tokens : mctx->get_n_kv();
+    // Keep the KV axis aligned like the cache, even when training reads current K/V directly.
+    const auto n_kv     = cparams.training && use_current_kv ? GGML_PAD(n_tokens, 256) : mctx->get_n_kv();
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
     // flash attention and the lightning indexer require an f16 mask
@@ -61,7 +62,7 @@ static bool can_reuse_kq_mask(
         const llama_cparams & cparams,
         bool use_current_kv = false) {
     const auto n_tokens = ubatch.n_tokens;
-    const auto n_kv     = cparams.training && use_current_kv ? n_tokens : mctx->get_n_kv();
+    const auto n_kv     = cparams.training && use_current_kv ? GGML_PAD(n_tokens, 256) : mctx->get_n_kv();
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
     bool res = true;
@@ -3372,7 +3373,7 @@ llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache() con
     const auto type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
     // note: there is no KV cache, so the KV values are the tokens of the batch, padded like the KV cache (see llama_kv_cache::get_n_kv)
-    const int64_t n_kv = cparams.training ? n_tokens : GGML_PAD(n_tokens, 256);
+    const int64_t n_kv = GGML_PAD(n_tokens, 256);
 
     inp->self_attn_mask.raw = ggml_new_tensor_4d(ctx0, type_mask, n_kv, n_tokens, 1, 1);
     ggml_set_input(inp->self_attn_mask.raw);
@@ -3845,6 +3846,7 @@ static ggml_tensor * build_attn_iswa_impl(
 
     // whole seq fits into batch in training mode
     const bool use_kv_cur = cparams.training && k_cur && v_cur;
+    // Direct training K/V bypasses the cache, but still needs its padded KV extent for attention.
     if (use_kv_cur) {
         GGML_ASSERT(mctx_cur->get_n_kv() >= gctx.n_tokens);
         GGML_ASSERT(k_cur->ne[2] == gctx.n_tokens);
@@ -3869,6 +3871,20 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * q = q_cur;
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+
+    if (use_kv_cur) {
+        const int64_t n_kv_pad = kq_mask->ne[0] - k->ne[2];
+
+        GGML_ASSERT(n_kv_pad >= 0);
+        if (n_kv_pad > 0) {
+            k = ggml_pad(ctx0, k, 0, 0, n_kv_pad, 0);
+            v = ggml_pad(ctx0, v, 0, 0, n_kv_pad, 0);
+
+            if (bias) {
+                bias = ggml_pad(ctx0, bias, n_kv_pad, 0, 0, 0);
+            }
+        }
+    }
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
