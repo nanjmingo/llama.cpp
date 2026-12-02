@@ -82,21 +82,44 @@ static void ggml_cuda_out_prod_lowp(
     const int64_t dps3 = ne3 / ne03;
     const bool src1_T = ggml_is_transposed(src1);
     const bool convert_src1 = !std::is_same_v<compute_t, float> ||
-        (src1_T ? nb11 : nb10) != sizeof(float);
+        (src1_T ? nb11 : nb10) != sizeof(float) ||
+        (src1_T ? nb10 : nb11) % sizeof(float) != 0;
+    const cublasOperation_t src1_cublas_op = convert_src1 ? CUBLAS_OP_T :
+        (src1_T ? CUBLAS_OP_N : CUBLAS_OP_T);
     const float alpha = 1.0f;
     const float beta = accumulate ? 1.0f : 0.0f;
     const int64_t ldc = nb1 / sizeof(float);
+
+    if constexpr (std::is_same_v<compute_t, float>) {
+        if (!convert_src0) {
+            // F32 src0 and dst are passed directly to cuBLAS even when src1
+            // needs conversion, so their matrix strides must be representable
+            // as float-element strides on every F32 path.
+            GGML_ASSERT(nb00 == sizeof(float));
+            GGML_ASSERT(nb01 % sizeof(float) == 0);
+            GGML_ASSERT(nb0 == sizeof(float));
+            GGML_ASSERT(nb1 % sizeof(float) == 0);
+        }
+    }
 
     // F32 x F32 -> F32 needs no conversion workspace when src1's inner stride
     // is cuBLAS-compatible. Batch independent GEMMs across dimensions 2 and 3.
     if constexpr (std::is_same_v<compute_t, float>) {
         if (!convert_src0 && !convert_src1) {
+            // These batch byte strides are converted to float-element strides
+            // below. Check only dimensions whose strides are actually used.
+            GGML_ASSERT(ne02 <= 1 || nb02 % sizeof(float) == 0);
+            GGML_ASSERT(ne03 <= 1 || nb03 % sizeof(float) == 0);
+            GGML_ASSERT(ne2 <= 1 || nb12 % sizeof(float) == 0);
+            GGML_ASSERT(ne3 <= 1 || nb13 % sizeof(float) == 0);
+            GGML_ASSERT(ne2 <= 1 || nb2 % sizeof(float) == 0);
+            GGML_ASSERT(ne3 <= 1 || nb3 % sizeof(float) == 0);
+
             const float * src0_d = (const float *) src0->data;
             const float * src1_d = (const float *) src1->data;
             float * dst_d = (float *) dst->data;
 
             const int64_t lda = nb01 / sizeof(float);
-            const cublasOperation_t src1_cublas_op = src1_T ? CUBLAS_OP_N : CUBLAS_OP_T;
             const int64_t ldb = (src1_T ? nb10 : nb11) / sizeof(float);
 
             const size_t s02 = nb02 / sizeof(float);
@@ -179,8 +202,6 @@ static void ggml_cuda_out_prod_lowp(
     const int threads = 256;
     const size_t compute_size = sizeof(compute_t);
     const int64_t lda = convert_src0 ? ne00 : nb01 / compute_size;
-    const cublasOperation_t src1_cublas_op = convert_src1 ? CUBLAS_OP_T :
-        (src1_T ? CUBLAS_OP_N : CUBLAS_OP_T);
     const int64_t ldb = convert_src1 ? ne10 :
         (src1_T ? nb10 : nb11) / sizeof(float);
     cublasPointerMode_t pointer_mode = CUBLAS_POINTER_MODE_HOST;
@@ -251,14 +272,14 @@ static void ggml_cuda_out_prod_lowp(
                                 src1_data, static_cast<int>(ldb),
                         &beta, dst_batch, static_cast<int>(ldc)));
                 } else if constexpr (std::is_same_v<compute_t, half>) {
-                    CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                    CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, src1_cublas_op,
                         static_cast<int>(ne00), static_cast<int>(ne10), static_cast<int>(n_rows),
                         scales.ptr + 1, src0_data, data_type, static_cast<int>(lda),
                                         src1_data, data_type, static_cast<int>(ldb),
                         scales.ptr + (overwrite ? 3 : 2), dst_batch, CUDA_R_32F, static_cast<int>(ldc),
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                 } else {
-                    CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                    CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, src1_cublas_op,
                         static_cast<int>(ne00), static_cast<int>(ne10), static_cast<int>(n_rows),
                         &alpha, src0_data, data_type, static_cast<int>(lda),
                                 src1_data, data_type, static_cast<int>(ldb),
