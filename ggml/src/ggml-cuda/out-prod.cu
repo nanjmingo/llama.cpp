@@ -333,6 +333,31 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst, cons
 }
 
 template<typename src_t, typename lowp_t>
+static __global__ void out_prod_id_gather_kernel(
+        const src_t * src, lowp_t * dst, const int32_t * route_indices,
+        const int64_t n_cols, const int64_t n_expert_used,
+        const int64_t stride_exp, const int64_t stride_tok,
+        const int64_t n_elements, const float * scale) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_elements) {
+        return;
+    }
+
+    const int64_t token_i = i / n_cols;
+    const int64_t col = i - token_i * n_cols;
+    const int64_t flat = route_indices[token_i];
+    const int64_t expert_slot = flat % n_expert_used;
+    const int64_t token = flat / n_expert_used;
+    const src_t value = src[expert_slot * stride_exp + token * stride_tok + col];
+
+    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<lowp_t, half>) {
+        dst[i] = ggml_cuda_cast<lowp_t>(value * (scale == nullptr ? 1.0f : *scale));
+    } else {
+        dst[i] = ggml_cuda_cast<lowp_t>(value);
+    }
+}
+
+template<typename src_t, typename lowp_t>
 static __global__ void out_prod_id_gather_batched_kernel(
         const src_t * src, lowp_t * dst,
         const int32_t * route_indices,
@@ -443,6 +468,60 @@ static void ggml_cuda_out_prod_id_impl(
     const float * b_base = (const float *) src1->data;
     float * d_base = (float *) dst->data;
 
+    if (group_size == 1) {
+        // Keep the per-expert path lean: no expert-range device lookup, no padding,
+        // and no batched GEMM with batch_count == 1.
+        for (size_t expert = 0; expert < expert_ranges_host.size(); ++expert) {
+            const ggml_cuda_mm_id_tile_spec & range = expert_ranges_host[expert];
+            const size_t expert_routes = static_cast<size_t>(range.col_high - range.col_low);
+            if (expert_routes == 0) {
+                continue;
+            }
+
+            const int64_t dst_offset = static_cast<int64_t>(expert) * dst_stride_e;
+            for (size_t token_begin = 0; token_begin < expert_routes; token_begin += max_tile_capacity) {
+                const int64_t tile_routes = static_cast<int64_t>(
+                    std::min(max_tile_capacity, expert_routes - token_begin));
+                const int64_t a_count = cols * tile_routes;
+                const int64_t b_count = rows * tile_routes;
+
+                out_prod_id_gather_kernel<src0_t, lowp_t><<<
+                    static_cast<int>((a_count + threads - 1) / threads), threads, 0, stream>>>(
+                        a_base, a_gathered.ptr,
+                        route_indices + range.col_low + token_begin, cols, n_expert_used,
+                        a_stride_exp, a_stride_tok, a_count, nullptr);
+                out_prod_id_gather_kernel<float, lowp_t><<<
+                    static_cast<int>((b_count + threads - 1) / threads), threads, 0, stream>>>(
+                        b_base, b_gathered.ptr,
+                        route_indices + range.col_low + token_begin, rows, n_expert_used,
+                        b_stride_exp, b_stride_tok, b_count, scale);
+                CUDA_CHECK(cudaGetLastError());
+
+                if constexpr (std::is_same_v<lowp_t, float>) {
+                    CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                        static_cast<int>(cols), static_cast<int>(rows), static_cast<int>(tile_routes),
+                        gemm_alpha, (const float *) a_gathered.ptr, static_cast<int>(cols),
+                                (const float *) b_gathered.ptr, static_cast<int>(rows),
+                        gemm_beta, d_base + dst_offset, static_cast<int>(cols)));
+                } else {
+                    CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                        static_cast<int>(cols), static_cast<int>(rows), static_cast<int>(tile_routes),
+                        gemm_alpha, a_gathered.ptr, data_type, static_cast<int>(cols),
+                                b_gathered.ptr, data_type, static_cast<int>(rows),
+                        gemm_beta, d_base + dst_offset, CUDA_R_32F, static_cast<int>(cols),
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                }
+            }
+        }
+
+        if (pointer_mode != target_pointer_mode) {
+            CUBLAS_CHECK(cublasSetPointerMode(handle, pointer_mode));
+        }
+        return;
+    }
+
+    GGML_ASSERT(expert_ranges != nullptr);
+
     for (int expert_begin = 0; expert_begin < static_cast<int>(expert_ranges_host.size());
          expert_begin += group_size) {
         const int group_count = std::min(group_size,
@@ -460,11 +539,7 @@ static void ggml_cuda_out_prod_id_impl(
 
         const size_t tile_capacity = std::min(group_max_routes, max_tile_capacity);
         for (size_t token_begin = 0; token_begin < group_max_routes; token_begin += tile_capacity) {
-            // With group_size == 1, use the exact remaining K for this expert. Grouped
-            // execution pads shorter experts to a common K within the expert group.
-            const size_t gemm_tile_capacity = group_size == 1
-                ? std::min(tile_capacity, group_max_routes - token_begin)
-                : tile_capacity;
+            const size_t gemm_tile_capacity = tile_capacity;
             const size_t a_batch_stride = static_cast<size_t>(cols) * gemm_tile_capacity;
             const size_t b_batch_stride = static_cast<size_t>(rows) * gemm_tile_capacity;
             const int64_t a_count = static_cast<int64_t>(a_batch_stride) * group_count;
@@ -666,11 +741,13 @@ void ggml_cuda_out_prod_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     }
     const int expert_group_size = grouped_expert_batch > 1 ? grouped_expert_batch : 1;
-    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> expert_ranges(ctx.pool(),
-        static_cast<size_t>(n_expert));
-    CUDA_CHECK(cudaMemcpyAsync(expert_ranges.ptr, expert_ranges_host.data(),
-        static_cast<size_t>(n_expert) * sizeof(ggml_cuda_mm_id_tile_spec),
-        cudaMemcpyHostToDevice, stream));
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> expert_ranges(ctx.pool());
+    if (expert_group_size > 1) {
+        expert_ranges.alloc(static_cast<size_t>(n_expert));
+        CUDA_CHECK(cudaMemcpyAsync(expert_ranges.ptr, expert_ranges_host.data(),
+            static_cast<size_t>(n_expert) * sizeof(ggml_cuda_mm_id_tile_spec),
+            cudaMemcpyHostToDevice, stream));
+    }
 
     if (use_fp16) {
         ggml_cuda_pool_alloc<unsigned int> absmax(ctx.pool(), 1);
