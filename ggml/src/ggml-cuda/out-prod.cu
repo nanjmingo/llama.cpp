@@ -168,12 +168,20 @@ static void ggml_cuda_out_prod_lowp(
                     src0_data = (const compute_t *) src0_tile;
                 }
 
-                const int64_t src1_elements = ne10 * n_rows;
-                out_prod_convert_src1_tile<<<
-                    (src1_elements + threads - 1) / threads, threads, 0, stream>>>(
-                        src1_tile, src1_temp, ne10, n_rows, nb10, nb11,
-                        std::is_same_v<compute_t, half> ? scales.ptr : nullptr);
-                CUDA_CHECK(cudaGetLastError());
+                if constexpr (std::is_same_v<compute_t, half>) {
+                    ggml_tensor src1_tile_view = *src1;
+                    src1_tile_view.ne[1] = n_rows;
+                    src1_tile_view.ne[2] = 1;
+                    src1_tile_view.ne[3] = 1;
+                    src1_tile_view.data = const_cast<char *>(src1_tile);
+                    ggml_cuda_f16_scale_convert(&src1_tile_view, (half *) src1_temp, scales.ptr, stream);
+                } else {
+                    const int64_t src1_elements = ne10 * n_rows;
+                    out_prod_convert_src1_tile<<<
+                        (src1_elements + threads - 1) / threads, threads, 0, stream>>>(
+                            src1_tile, src1_temp, ne10, n_rows, nb10, nb11, nullptr);
+                    CUDA_CHECK(cudaGetLastError());
+                }
 
                 const bool overwrite = row_begin == 0 && !accumulate;
                 const float beta = overwrite ? 0.0f : 1.0f;
