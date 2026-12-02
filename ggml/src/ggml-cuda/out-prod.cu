@@ -1,7 +1,7 @@
 #include "out-prod.cuh"
 #include "convert.cuh"
 #include "f16-scale.cuh"
-#include "mmid.cuh"
+#include "mmid-utils.cuh"
 
 #include <algorithm>
 #include <cstdint>
