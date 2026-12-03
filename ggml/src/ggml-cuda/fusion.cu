@@ -12,6 +12,7 @@
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
+#include "scale.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
 #include "ssm-conv.cuh"
@@ -1216,6 +1217,18 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return bias == 0.0f && scale->type == GGML_TYPE_F32;
     }
 
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_SCALE && ops.begin()[1] == GGML_OP_ADD) {
+        const ggml_tensor * scale = cgraph->nodes[node_idx];
+        const ggml_tensor * add   = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * other = add->src[0] == scale ? add->src[1] : add->src[1] == scale ? add->src[0] : nullptr;
+        const ggml_tensor * x     = scale->src[0];
+
+        return other && x->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 &&
+            other->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(x, scale) && ggml_are_same_shape(x, other) && ggml_are_same_shape(x, add) &&
+            ggml_is_contiguous(x) && ggml_is_contiguous(other) && ggml_is_contiguous(add);
+    }
+
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_SSM_CONV && ops.begin()[1] == GGML_OP_UNARY
      && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SILU) {
         const ggml_tensor * ssm_conv = cgraph->nodes[node_idx];
@@ -1982,6 +1995,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
                 return match.node_count - 1;
             }
+        }
+    }
+
+    if (node->op == GGML_OP_SCALE &&
+            ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_ADD }, {})) {
+        const int output_idx = i + 1;
+        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, &output_idx, 1)) {
+            ggml_cuda_op_scale_add(*cuda_ctx, cgraph->nodes[output_idx], node);
+            return 1;
         }
     }
 
