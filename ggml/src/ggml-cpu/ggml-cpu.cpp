@@ -563,7 +563,6 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_SSM_CONV:
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
-        case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
             // the kernels read every input as F32
             for (int i = 0; i < GGML_MAX_SRC && op->src[i]; ++i) {
@@ -572,6 +571,37 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 }
             }
             return true;
+        case GGML_OP_OPT_STEP_ADAMW: {
+            const ggml_tensor * weight = op->src[0];
+            const ggml_tensor * grad = op->src[1];
+            const ggml_tensor * moment_m = op->src[2];
+            const ggml_tensor * moment_v = op->src[3];
+            const ggml_tensor * params = op->src[4];
+            if (!weight || !grad || !moment_m || !moment_v || !params || op->type != weight->type ||
+                (weight->type != GGML_TYPE_F32 && weight->type != GGML_TYPE_F16 && weight->type != GGML_TYPE_BF16) ||
+                grad->type != GGML_TYPE_F32 || moment_m->type != moment_v->type ||
+                (moment_m->type != GGML_TYPE_F32 && moment_m->type != GGML_TYPE_F16 && moment_m->type != GGML_TYPE_BF16) ||
+                params->type != GGML_TYPE_F32 || ggml_nelements(params) != 7 ||
+                !ggml_are_same_shape(weight, grad) || !ggml_are_same_shape(weight, moment_m) ||
+                !ggml_are_same_shape(weight, moment_v) || !ggml_is_contiguous(weight) ||
+                !ggml_is_contiguous(grad) || !ggml_is_contiguous(moment_m) ||
+                !ggml_is_contiguous(moment_v) || !ggml_is_contiguous(params)) {
+                return false;
+            }
+            return true;
+        }
+        case GGML_OP_EXT_OUT_PROD_ID:
+            return op->src[0] != nullptr && op->src[1] != nullptr && op->src[2] != nullptr
+                && op->type        == GGML_TYPE_F32
+                && op->src[0]->type == GGML_TYPE_F32
+                && op->src[1]->type == GGML_TYPE_F32
+                && op->src[2]->type == GGML_TYPE_I32;
+        case GGML_OP_EXT_MUL_MAT_ID_BACK:
+            return op->src[0] != nullptr && op->src[1] != nullptr && op->src[2] != nullptr && op->src[3] != nullptr
+                && op->type == GGML_TYPE_F32
+                && (op->src[0]->type == GGML_TYPE_F32 || ggml_get_type_traits(op->src[0]->type)->to_float != nullptr)
+                && op->src[1]->type == GGML_TYPE_F32
+                && op->src[2]->type == GGML_TYPE_I32;
         default:
             return true;
     }
@@ -777,6 +807,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_threadpool_free") == 0) {
         return (void *)ggml_threadpool_free;
+    }
+    if (strcmp(name, "ggml_threadpool_get_n_threads") == 0) {
+        return (void *)ggml_threadpool_get_n_threads;
     }
     if (strcmp(name, "ggml_threadpool_pause") == 0) {
         return (void *)ggml_threadpool_pause;
