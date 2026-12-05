@@ -26,7 +26,7 @@ common_chat_prompt assistant_target_suffix(const common_chat_prompt & full) {
     size_t target_part = full.parts.size();
     for (size_t i = full.parts.size(); i > 0; --i) {
         const common_chat_prompt_part & part = full.parts[i - 1];
-        if (part.is_input && !part.text.empty()) {
+        if (part.is_input() && !part.text.empty()) {
             target_part = i - 1;
             break;
         }
@@ -34,12 +34,12 @@ common_chat_prompt assistant_target_suffix(const common_chat_prompt & full) {
     if (target_part == full.parts.size()) {
         throw std::runtime_error("rendered assistant message has no non-empty input part");
     }
-    while (target_part > 0 && full.parts[target_part - 1].is_input) {
+    while (target_part > 0 && full.parts[target_part - 1].is_input()) {
         --target_part;
     }
     common_chat_prompt suffix;
     for (size_t i = target_part; i < full.parts.size(); ++i) {
-        suffix.append(full.parts[i].text, full.parts[i].is_input);
+        suffix.append(full.parts[i].text, full.parts[i].mark);
     }
     return suffix;
 }
@@ -58,7 +58,7 @@ std::vector<common_chat_msg> convert_messages(const std::vector<dataset_message>
 
 void append_chat_prompt(rendered_example & output, const common_chat_prompt & prompt, float loss_weight) {
     for (const common_chat_prompt_part & part : prompt.parts) {
-        output.pieces.push_back({part.text, !part.is_input, loss_weight});
+        output.pieces.push_back({part.text, !part.is_input(), loss_weight});
     }
 }
 
