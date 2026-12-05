@@ -2,6 +2,10 @@
 
 #include "common.cuh"
 
+#ifdef GGML_CUDA_USE_CUB
+#include <cub/block/block_reduce.cuh>
+#endif // GGML_CUDA_USE_CUB
+
 // Return the power-of-two exponent that keeps round-to-nearest F16 conversion finite.
 // For binary16, values at or above 65520 round to infinity; values below it can
 // round to the largest finite value (65504).
@@ -21,17 +25,22 @@ static __device__ __forceinline__ void ggml_cuda_f16_scale_values(
     scales[1] = __uint_as_float((unsigned int) (127 - exponent) << 23);
 }
 
-template <bool is_contiguous>
+template <bool is_contiguous, int n_warps>
 static __global__ void ggml_cuda_f16_scale_absmax_kernel(
         const char * __restrict__ src,
         const int64_t ne0, const int64_t ne1, const int64_t ne2,
         const size_t nb0, const size_t nb1, const size_t nb2, const size_t nb3,
         const int64_t n_elements, unsigned int * __restrict__ absmax_bits) {
-    __shared__ unsigned int block_max;
-    if (threadIdx.x == 0) {
-        block_max = 0;
-    }
-    __syncthreads();
+    static_assert(n_warps > 0 && n_warps <= WARP_SIZE,
+        "The absmax kernel requires between 1 and 32 warps per block");
+#ifdef GGML_CUDA_USE_CUB
+    using BlockReduce = cub::BlockReduce<
+        unsigned int, n_warps * WARP_SIZE, cub::BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY>;
+    __shared__ typename BlockReduce::TempStorage reduce_storage;
+#else
+    // Keep a warp-reduction fallback for backends/toolkits where CUB is unavailable.
+    __shared__ unsigned int warp_max[n_warps];
+#endif // GGML_CUDA_USE_CUB
 
     unsigned int value_max = 0;
     const int64_t stride = (int64_t) blockDim.x * gridDim.x;
@@ -58,18 +67,37 @@ static __global__ void ggml_cuda_f16_scale_absmax_kernel(
         }
     }
 
-    // Reduce within each warp, then aggregate warp maxima once per block.
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value_max = max(value_max, __shfl_xor_sync(0xffffffff, value_max, offset));
-    }
-    if ((threadIdx.x & 31) == 0 && value_max != 0) {
-        atomicMax(&block_max, value_max);
-    }
-    __syncthreads();
-
+#ifdef GGML_CUDA_USE_CUB
+    // CUB performs the warp- and block-wide reduction using its tuned
+    // implementation. Only thread 0 publishes the block maximum.
+    const unsigned int block_max = BlockReduce(reduce_storage).Reduce(value_max, cub::Max());
     if (threadIdx.x == 0 && block_max != 0) {
         atomicMax(absmax_bits, block_max);
     }
+#else
+    // Reduce within each warp, then store one maximum per warp.
+    const int lane_id = threadIdx.x % WARP_SIZE;
+    const int warp_id = threadIdx.x / WARP_SIZE;
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        value_max = max(value_max, __shfl_xor_sync(0xffffffff, value_max, offset));
+    }
+    if (lane_id == 0) {
+        warp_max[warp_id] = value_max;
+    }
+    __syncthreads();
+
+    // The first warp reduces the per-warp maxima. No shared-memory atomics
+    // are needed because each warp writes to a distinct location.
+    if (warp_id == 0) {
+        value_max = lane_id < n_warps ? warp_max[lane_id] : 0;
+        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            value_max = max(value_max, __shfl_xor_sync(0xffffffff, value_max, offset));
+        }
+        if (lane_id == 0 && value_max != 0) {
+            atomicMax(absmax_bits, value_max);
+        }
+    }
+#endif // GGML_CUDA_USE_CUB
 }
 
 template <bool initialize_beta_one, bool initialize_beta_zero>
@@ -144,17 +172,18 @@ static void ggml_cuda_f16_scale_init(
     const int64_t n_elements = ggml_nelements(src);
     GGML_ASSERT(n_elements > 0);
     constexpr int threads = 256;
-    static_assert(threads % 32 == 0, "The absmax kernel requires full 32-lane warps");
+    static_assert(threads % WARP_SIZE == 0, "The absmax kernel requires full warps");
+    constexpr int n_warps = threads / WARP_SIZE;
     const int blocks = (int) std::min<int64_t>((n_elements + threads - 1) / threads, 4096);
     CUDA_CHECK(cudaMemsetAsync(absmax_bits, 0, sizeof(unsigned int), stream));
     if (ggml_is_contiguous(src)) {
-        ggml_cuda_f16_scale_absmax_kernel<true><<<blocks, threads, 0, stream>>>(
+        ggml_cuda_f16_scale_absmax_kernel<true, n_warps><<<blocks, threads, 0, stream>>>(
             (const char *) src->data,
             src->ne[0], src->ne[1], src->ne[2],
             src->nb[0], src->nb[1], src->nb[2], src->nb[3],
             n_elements, absmax_bits);
     } else {
-        ggml_cuda_f16_scale_absmax_kernel<false><<<blocks, threads, 0, stream>>>(
+        ggml_cuda_f16_scale_absmax_kernel<false, n_warps><<<blocks, threads, 0, stream>>>(
             (const char *) src->data,
             src->ne[0], src->ne[1], src->ne[2],
             src->nb[0], src->nb[1], src->nb[2], src->nb[3],
