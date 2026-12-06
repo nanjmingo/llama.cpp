@@ -5780,19 +5780,32 @@ static void ggml_compute_forward_get_rows_back_f32_f16(
     memset(dst->data, 0, ggml_nbytes(dst));
 
     const int nc = src0->ne[0];
-    const int nr = ggml_nelements(src1);
+    const int64_t nr = src1->ne[0];
+    const int64_t nbatch = src1->ne[1];
 
-    GGML_ASSERT( dst->ne[0] == nc);
+    GGML_ASSERT(dst->ne[0] == nc);
     GGML_ASSERT(src0->nb[0] == sizeof(ggml_fp16_t));
+    GGML_ASSERT(nr <= src0->ne[1]);
+    GGML_ASSERT(src0->ne[2] == nbatch && src0->ne[3] == 1);
+    GGML_ASSERT(dst->ne[2] == nbatch && dst->ne[3] == 1);
+    GGML_ASSERT(src1->ne[2] == 1 && src1->ne[3] == 1);
+    GGML_ASSERT(src1->nb[0] % sizeof(int32_t) == 0 && src1->nb[1] % sizeof(int32_t) == 0);
 
-    for (int i = 0; i < nr; ++i) {
-        const int r = ((int32_t *) src1->data)[i];
+    for (int64_t batch = 0; batch < nbatch; ++batch) {
+        const char * src0_batch = (const char *) src0->data + batch*src0->nb[2];
+        const char * src1_batch = (const char *) src1->data + batch*src1->nb[1];
+        char * dst_batch = (char *) dst->data + batch*dst->nb[2];
 
-        GGML_ASSERT(r >= 0 && r < dst->ne[1]);
+        for (int64_t i = 0; i < nr; ++i) {
+            const int r = *(const int32_t *) (src1_batch + i*src1->nb[0]);
 
-        for (int j = 0; j < nc; ++j) {
-            ggml_fp16_t v = ((ggml_fp16_t *) ((char *) src0->data + i*src0->nb[1]))[j];
-            ((float *) ((char *) dst->data + r*dst->nb[1]))[j] += GGML_CPU_FP16_TO_FP32(v);
+            GGML_ASSERT(r >= 0 && r < dst->ne[1]);
+
+            const ggml_fp16_t * src0_row = (const ggml_fp16_t *) (src0_batch + i*src0->nb[1]);
+            float * dst_row = (float *) (dst_batch + r*dst->nb[1]);
+            for (int j = 0; j < nc; ++j) {
+                dst_row[j] += GGML_CPU_FP16_TO_FP32(src0_row[j]);
+            }
         }
     }
 }
@@ -5815,20 +5828,31 @@ static void ggml_compute_forward_get_rows_back_f32(
     memset(dst->data, 0, ggml_nbytes(dst));
 
     const int nc = src0->ne[0];
-    const int nr = ggml_nelements(src1);
+    const int64_t nr = src1->ne[0];
+    const int64_t nbatch = src1->ne[1];
 
-    GGML_ASSERT( dst->ne[0] == nc);
+    GGML_ASSERT(dst->ne[0] == nc);
     GGML_ASSERT(src0->nb[0] == sizeof(float));
+    GGML_ASSERT(nr <= src0->ne[1]);
+    GGML_ASSERT(src0->ne[2] == nbatch && src0->ne[3] == 1);
+    GGML_ASSERT(dst->ne[2] == nbatch && dst->ne[3] == 1);
+    GGML_ASSERT(src1->ne[2] == 1 && src1->ne[3] == 1);
+    GGML_ASSERT(src1->nb[0] % sizeof(int32_t) == 0 && src1->nb[1] % sizeof(int32_t) == 0);
 
-    for (int i = 0; i < nr; ++i) {
-        const int r = ((int32_t *) src1->data)[i];
+    for (int64_t batch = 0; batch < nbatch; ++batch) {
+        const char * src0_batch = (const char *) src0->data + batch*src0->nb[2];
+        const char * src1_batch = (const char *) src1->data + batch*src1->nb[1];
+        char * dst_batch = (char *) dst->data + batch*dst->nb[2];
 
-        GGML_ASSERT(r >= 0 && r < dst->ne[1]);
+        for (int64_t i = 0; i < nr; ++i) {
+            const int r = *(const int32_t *) (src1_batch + i*src1->nb[0]);
 
-        ggml_vec_add_f32(nc,
-                (float *) ((char *)  dst->data + r*dst->nb[1]),
-                (float *) ((char *)  dst->data + r*dst->nb[1]),
-                (float *) ((char *) src0->data + i*src0->nb[1]));
+            GGML_ASSERT(r >= 0 && r < dst->ne[1]);
+
+            float * dst_row = (float *) (dst_batch + r*dst->nb[1]);
+            const float * src0_row = (const float *) (src0_batch + i*src0->nb[1]);
+            ggml_vec_add_f32(nc, dst_row, dst_row, src0_row);
+        }
     }
 }
 

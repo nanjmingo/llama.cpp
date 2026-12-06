@@ -3107,7 +3107,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_get_rows(ctx, dst);
             break;
         case GGML_OP_GET_ROWS_BACK:
-            ggml_cuda_op_get_rows_back(ctx, dst);
+            if (dst->ne[2] > 1 || !ggml_is_contiguous(dst->src[1])) {
+                ggml_cuda_op_get_rows_back_batch(ctx, dst);
+            } else {
+                ggml_cuda_op_get_rows_back(ctx, dst);
+            }
             break;
         case GGML_OP_SET_ROWS:
             ggml_cuda_op_set_rows(ctx, dst);
