@@ -156,39 +156,6 @@ static __global__ void k_get_rows_back_float(
     }
 }
 
-static __global__ void k_get_rows_back_float_batch(
-        const float * __restrict__ grad, const int32_t * __restrict__ rows, float * __restrict__ dst,
-        const int64_t ncols, const int64_t nrows_grad, const int64_t nrows_dst, const int64_t nbatch,
-        const int64_t s_rows0, const int64_t s_rows1) {
-    const int col = blockIdx.x*blockDim.x + threadIdx.x;
-
-    if (col >= ncols) {
-        return;
-    }
-
-    ggml_cuda_pdl_sync();
-
-    // Both grid.y and grid.z are clamped to CUDA grid limits, so stride over rows and batches.
-    for (int64_t batch = blockIdx.z; batch < nbatch; batch += gridDim.z) {
-        const float * grad_batch = grad + batch*nrows_grad*ncols;
-        const int32_t * rows_batch = rows + batch*s_rows1;
-        float * dst_batch = dst + batch*nrows_dst*ncols;
-
-        for (int64_t dst_row = blockIdx.y; dst_row < nrows_dst; dst_row += gridDim.y) {
-            float sum = 0.0f;
-
-            for (int64_t i = 0; i < nrows_grad; ++i) {
-                if (rows_batch[i*s_rows0] != dst_row) {
-                    continue;
-                }
-                sum += grad_batch[i*ncols + col];
-            }
-
-            dst_batch[dst_row*ncols + col] = sum;
-        }
-    }
-}
-
 template<int qk, int qr, dequantize_kernel_t dq, typename dst_t>
 static void get_rows_cuda_q(
         const void * src0_d, const int32_t * src1_d, dst_t * dst_d,
@@ -522,6 +489,39 @@ void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
     const dim3 block_nums(block_num_x, MIN(ne1, (int64_t)UINT16_MAX), 1);
 
     k_get_rows_back_float<<<block_nums, block_dims, 0, stream>>>(src0_d, src1_d, dst_d, ne00, ne10, ne1);
+}
+
+static __global__ void k_get_rows_back_float_batch(
+        const float * __restrict__ grad, const int32_t * __restrict__ rows, float * __restrict__ dst,
+        const int64_t ncols, const int64_t nrows_grad, const int64_t nrows_dst, const int64_t nbatch,
+        const int64_t s_rows0, const int64_t s_rows1) {
+    const int col = blockIdx.x*blockDim.x + threadIdx.x;
+
+    if (col >= ncols) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+
+    // Both grid.y and grid.z are clamped to CUDA grid limits, so stride over rows and batches.
+    for (int64_t batch = blockIdx.z; batch < nbatch; batch += gridDim.z) {
+        const float * grad_batch = grad + batch*nrows_grad*ncols;
+        const int32_t * rows_batch = rows + batch*s_rows1;
+        float * dst_batch = dst + batch*nrows_dst*ncols;
+
+        for (int64_t dst_row = blockIdx.y; dst_row < nrows_dst; dst_row += gridDim.y) {
+            float sum = 0.0f;
+
+            for (int64_t i = 0; i < nrows_grad; ++i) {
+                if (rows_batch[i*s_rows0] != dst_row) {
+                    continue;
+                }
+                sum += grad_batch[i*ncols + col];
+            }
+
+            dst_batch[dst_row*ncols + col] = sum;
+        }
+    }
 }
 
 void ggml_cuda_op_get_rows_back_batch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
