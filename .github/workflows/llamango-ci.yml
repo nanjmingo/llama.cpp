@@ -323,3 +323,32 @@ jobs:
           PYTHON
 
           gh release edit "$RELEASE_TAG" --notes-file release-notes-current.md
+
+      - name: Fail workflow when PTXAS warnings were detected
+        shell: bash
+        env:
+          CUDA_13_0_SPILL_COUNT: ${{ needs.build-ubuntu-x64-cuda-13-0.outputs.spill_count }}
+          CUDA_13_0_LOCAL_MEMORY_COUNT: ${{ needs.build-ubuntu-x64-cuda-13-0.outputs.local_memory_count }}
+          CUDA_12_8_SPILL_COUNT: ${{ needs.build-ubuntu-x64-cuda-12-8.outputs.spill_count }}
+          CUDA_12_8_LOCAL_MEMORY_COUNT: ${{ needs.build-ubuntu-x64-cuda-12-8.outputs.local_memory_count }}
+        run: |
+          set -euo pipefail
+
+          count_or_zero() {
+            local value="${1:-0}"
+            if [[ "$value" =~ ^[0-9]+$ ]]; then
+              printf '%s' "$value"
+            else
+              printf '0'
+            fi
+          }
+
+          cuda_13_0_spills="$(count_or_zero "${CUDA_13_0_SPILL_COUNT:-}")"
+          cuda_13_0_local_memory="$(count_or_zero "${CUDA_13_0_LOCAL_MEMORY_COUNT:-}")"
+          cuda_12_8_spills="$(count_or_zero "${CUDA_12_8_SPILL_COUNT:-}")"
+          cuda_12_8_local_memory="$(count_or_zero "${CUDA_12_8_LOCAL_MEMORY_COUNT:-}")"
+
+          if (( cuda_13_0_spills > 0 || cuda_13_0_local_memory > 0 || cuda_12_8_spills > 0 || cuda_12_8_local_memory > 0 )); then
+            echo "::error::PTXAS warnings detected: CUDA 13.0 (${cuda_13_0_spills} spill, ${cuda_13_0_local_memory} local-memory), CUDA 12.8 (${cuda_12_8_spills} spill, ${cuda_12_8_local_memory} local-memory)."
+            exit 1
+          fi

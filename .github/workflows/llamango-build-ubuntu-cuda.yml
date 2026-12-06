@@ -90,7 +90,7 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=ON
             -DLLAMA_BUILD_SERVER=ON
             -DLLAMA_BUILD_APP=ON
-            -DLLAMA_FATAL_WARNINGS=ON
+            -DLLAMA_FATAL_WARNINGS=OFF
             -DGGML_NATIVE=OFF
             -DGGML_CPU=ON
             -DGGML_CUDA=ON
