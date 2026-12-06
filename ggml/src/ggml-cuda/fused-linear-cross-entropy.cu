@@ -21,7 +21,6 @@ static __global__ void ggml_cuda_fused_linear_ce_init_kernel(
     }
 }
 
-#ifdef GGML_CUDA_USE_CUB
 template <int ITEMS_PER_THREAD>
 static __global__ void ggml_cuda_fused_linear_ce_lse_update_kernel(
         const float * logits,
@@ -39,6 +38,14 @@ static __global__ void ggml_cuda_fused_linear_ce_lse_update_kernel(
         return;
     }
 
+#ifdef GGML_CUDA_USE_CUB
+    using BlockReduce = cub::BlockReduce<
+        float, GGML_CUDA_FUSED_LINEAR_CE_THREADS, cub::BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY>;
+    __shared__ typename BlockReduce::TempStorage reduce_storage;
+    __shared__ float shared_tile_max;
+#else
+    __shared__ float shared[GGML_CUDA_FUSED_LINEAR_CE_THREADS];
+#endif // GGML_CUDA_USE_CUB
     __shared__ float shared_target_logit;
 
     const float * row = logits + token * n_vocab_tile;
@@ -64,11 +71,7 @@ static __global__ void ggml_cuda_fused_linear_ce_lse_update_kernel(
         values[item] = value;
     }
 
-    using BlockReduce = cub::BlockReduce<
-        float, GGML_CUDA_FUSED_LINEAR_CE_THREADS, cub::BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY>;
-    __shared__ typename BlockReduce::TempStorage reduce_storage;
-    __shared__ float shared_tile_max;
-
+#ifdef GGML_CUDA_USE_CUB
     const float block_max = BlockReduce(reduce_storage).Reduce(
         local_max, ggml_cuda_cub_max_op<float>{});
     if (threadIdx.x == 0) {
@@ -76,74 +79,7 @@ static __global__ void ggml_cuda_fused_linear_ce_lse_update_kernel(
     }
     __syncthreads();
     const float tile_max = shared_tile_max;
-
-    float local_sum = 0.0f;
-#pragma unroll
-    for (int item = 0; item < ITEMS_PER_THREAD; ++item) {
-        const int64_t vocab = (int64_t) threadIdx.x + (int64_t) item * blockDim.x;
-        if (vocab < n_vocab_tile) {
-            local_sum += expf(values[item] - tile_max);
-        }
-    }
-    const float tile_sum = BlockReduce(reduce_storage).Sum(local_sum);
-
-    if (threadIdx.x == 0) {
-        const float old_max = running_max[token];
-        const float new_max = fmaxf(old_max, tile_max);
-        running_sum[token] = running_sum[token] * expf(old_max - new_max) +
-            tile_sum * expf(tile_max - new_max);
-        running_max[token] = new_max;
-
-        if (target_index >= 0) {
-            target_logit[token] = shared_target_logit;
-        }
-    }
-}
 #else
-template <int ITEMS_PER_THREAD>
-static __global__ void ggml_cuda_fused_linear_ce_lse_update_kernel(
-        const float * logits,
-        const int32_t * labels,
-        const float * weights,
-        float * running_max,
-        float * running_sum,
-        float * target_logit,
-        int64_t n_vocab_tile,
-        int64_t n_tokens,
-        int64_t vocab_start,
-        float softcap) {
-    const int64_t token = blockIdx.x;
-    if (token >= n_tokens || labels[token] < 0 || weights[token] == 0.0f) {
-        return;
-    }
-
-    __shared__ float shared_target_logit;
-
-    const float * row = logits + token * n_vocab_tile;
-    const int64_t label = labels[token];
-    const int64_t target_index =
-        label >= vocab_start && label < vocab_start + n_vocab_tile ? label - vocab_start : -1;
-
-    // Retain transformed logits in registers so max and sum share one read.
-    float values[ITEMS_PER_THREAD];
-    float local_max = -INFINITY;
-#pragma unroll
-    for (int item = 0; item < ITEMS_PER_THREAD; ++item) {
-        const int64_t vocab = (int64_t) threadIdx.x + (int64_t) item * blockDim.x;
-        float value = -INFINITY;
-        if (vocab < n_vocab_tile) {
-            const float raw = row[vocab];
-            value = softcap > 0.0f ? softcap * tanhf(raw / softcap) : raw;
-            local_max = fmaxf(local_max, value);
-            if (vocab == target_index) {
-                shared_target_logit = value;
-            }
-        }
-        values[item] = value;
-    }
-
-    __shared__ float shared[GGML_CUDA_FUSED_LINEAR_CE_THREADS];
-
     shared[threadIdx.x] = local_max;
     __syncthreads();
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -153,6 +89,7 @@ static __global__ void ggml_cuda_fused_linear_ce_lse_update_kernel(
         __syncthreads();
     }
     const float tile_max = shared[0];
+#endif // GGML_CUDA_USE_CUB
 
     float local_sum = 0.0f;
 #pragma unroll
@@ -163,6 +100,9 @@ static __global__ void ggml_cuda_fused_linear_ce_lse_update_kernel(
         }
     }
 
+#ifdef GGML_CUDA_USE_CUB
+    const float tile_sum = BlockReduce(reduce_storage).Sum(local_sum);
+#else
     shared[threadIdx.x] = local_sum;
     __syncthreads();
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -172,6 +112,7 @@ static __global__ void ggml_cuda_fused_linear_ce_lse_update_kernel(
         __syncthreads();
     }
     const float tile_sum = shared[0];
+#endif // GGML_CUDA_USE_CUB
 
     if (threadIdx.x == 0) {
         const float old_max = running_max[token];
@@ -185,7 +126,6 @@ static __global__ void ggml_cuda_fused_linear_ce_lse_update_kernel(
         }
     }
 }
-#endif // GGML_CUDA_USE_CUB
 
 static __global__ void ggml_cuda_fused_linear_ce_finish_kernel(
         const int32_t * labels,
