@@ -490,3 +490,71 @@ void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
     k_get_rows_back_float<<<block_nums, block_dims, 0, stream>>>(src0_d, src1_d, dst_d, ne00, ne10, ne1);
 }
+
+static __global__ void k_get_rows_back_float_batch(
+        const float * __restrict__ grad, const int32_t * __restrict__ rows, float * __restrict__ dst,
+        const int64_t ncols, const int64_t nrows_grad, const int64_t nrows_dst, const int64_t nbatch,
+        const int64_t s_rows0, const int64_t s_rows1) {
+    const int col = blockIdx.x*blockDim.x + threadIdx.x;
+
+    if (col >= ncols) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+
+    // Both grid.y and grid.z are clamped to CUDA grid limits, so stride over rows and batches.
+    for (int64_t batch = blockIdx.z; batch < nbatch; batch += gridDim.z) {
+        const float * grad_batch = grad + batch*nrows_grad*ncols;
+        const int32_t * rows_batch = rows + batch*s_rows1;
+        float * dst_batch = dst + batch*nrows_dst*ncols;
+
+        for (int64_t dst_row = blockIdx.y; dst_row < nrows_dst; dst_row += gridDim.y) {
+            float sum = 0.0f;
+
+            for (int64_t i = 0; i < nrows_grad; ++i) {
+                if (rows_batch[i*s_rows0] != dst_row) {
+                    continue;
+                }
+                sum += grad_batch[i*ncols + col];
+            }
+
+            dst_batch[dst_row*ncols + col] = sum;
+        }
+    }
+}
+
+void ggml_cuda_op_get_rows_back_batch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0]; // gradients of forward pass output
+    const ggml_tensor * src1 = dst->src[1]; // src1 in forward pass
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const float   * src0_d = (const float   *) src0->data;
+    const int32_t * src1_d = (const int32_t *) src1->data;
+    float         * dst_d  = (float         *) dst->data;
+
+    cudaStream_t stream = ctx.stream();
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->type == GGML_TYPE_I32);
+    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+
+    GGML_ASSERT(ggml_is_contiguous(src0));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(nb10 % sizeof(int32_t) == 0 && nb11 % sizeof(int32_t) == 0);
+
+    const int64_t nbatch = ne11;
+    GGML_ASSERT(ne03 == 1 && ne12*ne13 == 1 && ne3 == 1);
+    GGML_ASSERT(ne02 == nbatch && ne2 == nbatch);
+
+    const dim3 block_dims(CUDA_GET_ROWS_BACK_BLOCK_SIZE, 1, 1);
+    const int block_num_x = (ne00 + CUDA_GET_ROWS_BACK_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BACK_BLOCK_SIZE;
+    const dim3 block_nums(
+        block_num_x,
+        MIN(ne1, (int64_t)UINT16_MAX),
+        MIN(nbatch, (int64_t)UINT16_MAX));
+
+    k_get_rows_back_float_batch<<<block_nums, block_dims, 0, stream>>>(src0_d, src1_d, dst_d,
+        ne00, ne10, ne1, nbatch, nb10/sizeof(int32_t), nb11/sizeof(int32_t));
+}
