@@ -2,13 +2,7 @@
 
 #include "common.cuh"
 
-#ifdef GGML_CUDA_USE_CUB
-#include <cub/version.cuh>
-#include <cub/block/block_reduce.cuh>
-#if CUB_VERSION >= 300000
-#include <cuda/functional>
-#endif // CUB_VERSION >= 300000
-#endif // GGML_CUDA_USE_CUB
+#include "cub-compat.cuh"
 
 // Return the power-of-two exponent that keeps round-to-nearest F16 conversion finite.
 // For binary16, values at or above 65520 round to infinity; values below it can
@@ -72,15 +66,8 @@ static __global__ void ggml_cuda_f16_scale_absmax_kernel(
     }
 
 #ifdef GGML_CUDA_USE_CUB
-    // CUB 3.0 removed cub::Max in favor of cuda::maximum.
-    // Keep compatibility with CUB 2.x (CUDA 12.8 and earlier).
-#if CUB_VERSION >= 300000
     const unsigned int block_max =
-        BlockReduce(reduce_storage).Reduce(value_max, cuda::maximum<unsigned int>{});
-#else
-    const unsigned int block_max =
-        BlockReduce(reduce_storage).Reduce(value_max, cub::Max());
-#endif // CUB_VERSION >= 300000
+        BlockReduce(reduce_storage).Reduce(value_max, ggml_cuda_cub_max_op<unsigned int>{});
     if (threadIdx.x == 0 && block_max != 0) {
         atomicMax(absmax_bits, block_max);
     }
