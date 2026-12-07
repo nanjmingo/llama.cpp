@@ -41,7 +41,6 @@ jobs:
     if: ${{ !inputs.skip_build }}
     outputs:
       spill_count: ${{ steps.ptxas-resource-count.outputs.spill_count }}
-      local_memory_count: ${{ steps.ptxas-resource-count.outputs.local_memory_count }}
     concurrency:
       group: ${{ inputs.cache_key_prefix }}-${{ github.ref }}
       queue: max
@@ -91,7 +90,7 @@ jobs:
             -G Ninja
             -DCMAKE_BUILD_TYPE=Release
             "-DCMAKE_CUDA_ARCHITECTURES=${cuda_architectures}"
-            -DCMAKE_CUDA_FLAGS=-Xptxas=--warn-on-spills,--warn-on-local-memory-usage
+            -DCMAKE_CUDA_FLAGS=-Xptxas=--warn-on-spills
             -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON
             -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-12
             -DCMAKE_CUDA_RUNTIME_LIBRARY=Static
@@ -126,11 +125,9 @@ jobs:
         run: |
           set -euo pipefail
           spill_count="$(grep -Eic "ptxas warning[[:space:]]*:[[:space:]]*Registers are spilled to local memory in function" cuda-build.log || true)"
-          local_memory_count="$(grep -Eic "ptxas warning[[:space:]]*:[[:space:]]*Local memory used for function" cuda-build.log || true)"
 
           echo "spill_count=${spill_count}" >> "$GITHUB_OUTPUT"
-          echo "local_memory_count=${local_memory_count}" >> "$GITHUB_OUTPUT"
-          echo "PTXAS warnings: ${spill_count} spill, ${local_memory_count} local-memory."
+          echo "PTXAS warnings: ${spill_count} spill."
 
       - name: Upload CUDA build log
         if: always() && steps.build.outcome != 'skipped'
