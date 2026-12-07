@@ -79,7 +79,7 @@ export type {
 	FileProcessingResult,
 	FileMentionEntry,
 	ChatFormCommand,
-	ChatCommandsOptions,
+	ChatCommandsOptions
 } from './chat.d';
 
 // Database types
@@ -107,7 +107,7 @@ export type {
 	ModelOption,
 	ModelDownloadEntry,
 	ModelDownloadFileProgress,
-	ModelDownloadProgress,
+	ModelDownloadFilesProgress,
 	ModelLoadProgress,
 	ModelSidecarBadge,
 	ModalityCapabilities

@@ -6,9 +6,11 @@ import {
 	SHORTCUT_SETTINGS
 } from './keyboard-shortcuts.constants';
 import { ROUTES } from './routes.constants';
+import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants';
 import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
+import McpLogo from '#lib/components/app/mcp/McpLogo.svelte';
 import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
@@ -71,12 +73,12 @@ export const SYSTEM_MESSAGE_PLACEHOLDER = 'System message';
 
 /** Data attributes for app-level DOM contracts. */
 export const UI_DATA_ATTRS = {
+	...LIB_UI_DATA_ATTRS,
 	ACTIVE: 'data-active',
 	ACTIVE_TAB: 'data-active-tab',
 	/** On <html> while the main chat form is expanded (a full-screen sheet on a phone). */
 	CHAT_FORM_SHEET: 'data-chat-form-sheet',
 	CONVERSATION_ROW: 'data-conversation-row',
-	HIGHLIGHT_THEME_PREVIEW: 'data-highlight-theme-preview',
 	PICKER_INDEX: 'data-picker-index',
 	RESULT_INDEX: 'data-result-index',
 	THUMBNAIL_INDEX: 'data-thumbnail-index'
@@ -162,7 +164,8 @@ export const MAX_HEIGHT_CODE_BLOCK = '22rem';
 
 /**
  * The sidebar's actions, all at its top: a new chat and a search, then the app around the chats -
- * the models and the settings, each waiting behind its own setting.
+ * the models, the MCP servers while Enable MCP is on, and the settings, each waiting behind its
+ * own setting.
  */
 export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 	{
@@ -178,6 +181,11 @@ export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 		icon: MODEL_ICON,
 		keys: SHORTCUT_MODELS,
 		tooltip: 'Models'
+	},
+	{
+		action: SidebarAction.MCP_SERVERS,
+		icon: McpLogo,
+		tooltip: 'MCP'
 	},
 	{
 		action: SidebarAction.SETTINGS,

@@ -2,8 +2,8 @@
  * Unified exports for all utility functions
  * Import utilities from '#lib/utils/index.ts' for cleaner imports
  *
- * For browser-only utilities (pdf-processing, audio-recording, svg-to-png,
- * webp-to-png, process-uploaded-files, convert-files-to-extra), use:
+ * For browser-only utilities (pdf-processing, audio-recording, image-to-png,
+ * process-uploaded-files, convert-files-to-extra), use:
  * import { ... } from '#lib/utils/browser-only.ts'
  */
 
@@ -147,9 +147,7 @@ export { shouldTypeToFocus } from './type-to-focus';
 export { maskInlineLaTeX, preprocessLaTeX } from './latex-protection';
 
 // Modality file validation utilities
-export {
-	filterFilesByModalities
-} from './modality-file-validation';
+export { filterFilesByModalities } from './modality-file-validation';
 
 // Model name utilities
 export {
@@ -310,9 +308,7 @@ export {
 } from './mention-badge';
 
 // Chat template utilities
-export {
-	detectThinkingSupport
-} from './chat-template-thinking-detector';
+export { detectThinkingSupport } from './chat-template-thinking-detector';
 
 // Agentic content utilities (structured section derivation)
 export {
@@ -331,7 +327,6 @@ export {
 export { computeLineDiff, prefixFor, renderUnifiedDiff, type DiffLine } from './compute-line-diff';
 
 // Partial-incremental JSON parser for streaming tool arguments
-export { memoizeBounded } from './memoize-bounded';
 
 // `exec_shell_command` result parsing
 export { parseExecShellCommandError } from './parse-exec-shell-error';
@@ -397,9 +392,18 @@ export { getChatCommands } from './chat-commands';
 export {
 	canCompactMessages,
 	compactionCut,
+	compactionThreshold,
 	compactionTokensBefore,
+	contextTokensOf,
+	estimateTokens,
+	keptSteps,
 	lastContextBearingMessage,
-	sliceAtLastCompaction
+	overflowKeptSteps,
+	percentOfContext,
+	shouldAutoCompact,
+	sliceAtLastCompaction,
+	timingsTokens,
+	toolActivityOf
 } from './compaction';
 
 // Sandbox tool definition
