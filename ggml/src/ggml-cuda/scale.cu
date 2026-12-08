@@ -63,3 +63,40 @@ void ggml_cuda_op_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         scale_f32_cuda((const float *) src0->data, (float *) dst->data, scale, bias, src0, dst, stream);
     }
 }
+
+static __global__ void scale_add_f32(const float * x, const float * add, float * dst,
+                                     const float scale, const float bias, const uint32_t k) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    if (i >= k) {
+        return;
+    }
+
+    const float scaled = __fmaf_rn(scale, x[i], bias);
+    dst[i] = __fadd_rn(scaled, add[i]);
+}
+
+void ggml_cuda_op_scale_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * scale_node) {
+    const ggml_tensor * src0 = scale_node->src[0];
+    const ggml_tensor * add  = dst->src[0] == scale_node ? dst->src[1] : dst->src[0];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(src0, add) && ggml_are_same_shape(src0, dst));
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(add) && ggml_is_contiguous(dst));
+
+    float factor;
+    float bias;
+    memcpy(&factor, (float *) scale_node->op_params + 0, sizeof(float));
+    memcpy(&bias,   (float *) scale_node->op_params + 1, sizeof(float));
+
+    const int64_t n = ggml_nelements(src0);
+    GGML_ASSERT(n <= std::numeric_limits<uint32_t>::max());
+    const int64_t num_blocks = (n + CUDA_SCALE_BLOCK_SIZE - 1) / CUDA_SCALE_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+        MIN(MAX_GRIDDIM_X, num_blocks), CUDA_SCALE_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(scale_add_f32, launch_params,
+        (const float *) src0->data, (const float *) add->data, (float *) dst->data,
+        factor, bias, (uint32_t) n);
+}
