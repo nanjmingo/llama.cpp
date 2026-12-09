@@ -4,6 +4,12 @@
 #include "llama.h"
 
 #ifdef __cplusplus
+#include <string>
+#include <utility>
+#include <vector>
+#endif
+
+#ifdef __cplusplus
 extern "C" {
 #endif
 
@@ -42,6 +48,10 @@ LLAMA_API bool llama_opt_epoch_range_ex(
 
 #ifdef __cplusplus
 }
+
+// C++-only access to the runtime model tensor map.
+LLAMA_API const std::vector<std::pair<std::string, ggml_tensor *>> &
+llamango_internal_get_tensor_map(const struct llama_model * model);
 #endif
 
 #endif // LLAMANGO_H

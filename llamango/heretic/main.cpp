@@ -7,6 +7,7 @@
 #include "common.h"
 #include "llama-ext.h"
 #include "llama-model.h"
+#include "llamango.h"
 #include "log.h"
 
 #include <algorithm>
@@ -236,7 +237,7 @@ int main(int argc, char ** argv) {
         options.model_path = params.model.path;
         const std::string architecture = get_architecture(model);
         dataset = format_prompts(model, dataset, options.apply_chat_template);
-        const auto & runtime_tensor_map = llama_internal_get_tensor_map(model);
+        const auto & runtime_tensor_map = llamango_internal_get_tensor_map(model);
         std::vector<std::pair<std::string, ggml_tensor *>> model_tensors(runtime_tensor_map.begin(), runtime_tensor_map.end());
 
         heretic_direction_capture direction_capture;
