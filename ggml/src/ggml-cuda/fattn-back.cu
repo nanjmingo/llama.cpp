@@ -287,7 +287,9 @@ static __global__ void fattn_back_gemm_rows(const fattn_back_params P, float * S
     const float slope = get_alibi_slope(P.max_bias, static_cast<uint32_t>(h), P.n_head_log2, P.m0, P.m1f);
     const float sink  = sinks ? sinks[h] : -INFINITY;
 
-    float M = sink;
+    // Each thread maintains an online (max, sum-exp) pair; thread 0 also owns the sink.
+    float local_M = threadIdx.x == 0 ? sink : -INFINITY;
+    float local_sum = threadIdx.x == 0 && sink != -INFINITY ? 1.0f : 0.0f;
     for (int64_t j = threadIdx.x; j < P.KV; j += blockDim.x) {
         const float mv = mrow ? slope*__half2float(mrow[j]) : 0.0f;
         float s = -INFINITY;
@@ -299,23 +301,26 @@ static __global__ void fattn_back_gemm_rows(const fattn_back_params P, float * S
             s += mv;
         }
         srow[j] = s;
-        M = fmaxf(M, s);
+        if (s != -INFINITY) {
+            if (s > local_M) {
+                local_sum = local_sum*expf(local_M - s) + 1.0f;
+                local_M = s;
+            } else {
+                local_sum += expf(s - local_M);
+            }
+        }
     }
-    M = fb_block_reduce(M, true, sh);
-    float sum = 0.0f;
-    for (int64_t j = threadIdx.x; j < P.KV; j += blockDim.x) {
-        sum += srow[j] == -INFINITY ? 0.0f : expf(srow[j] - M);
-    }
+    const float M = fb_block_reduce(local_M, true, sh);
+    float sum = local_M == -INFINITY ? 0.0f : local_sum*expf(local_M - M);
     sum = fb_block_reduce(sum, false, sh);
-    if (sinks && M != -INFINITY) {
-        sum += expf(sink - M);
-    }
     const float L = M == -INFINITY ? -INFINITY : M + logf(sum);
     for (int64_t j = threadIdx.x; j < P.KV; j += blockDim.x) {
         const float p = L == -INFINITY || srow[j] == -INFINITY ? 0.0f : expf(srow[j] - L);
-        srow[j] = p;
         if (S_f16) {
             S_f16[(h*R + i)*P.KV + j] = __float2half_rn(p);
+        }
+        if (!S_f16 || P.softcap != 0.0f) {
+            srow[j] = p;
         }
     }
 
@@ -339,8 +344,8 @@ static __global__ void fattn_back_gemm_rows(const fattn_back_params P, float * S
     }
 }
 
-static __global__ void fattn_back_gemm_ds(const fattn_back_params P, const float * S, float * dP,
-        half * dP_f16, const float * dP_convert_scale,
+static __global__ void fattn_back_gemm_ds(const fattn_back_params P, const float * S, const half * S_f16,
+        float * dP, half * dP_f16, const float * dP_convert_scale,
         const half * mask, const float * Lbuf, const float * Dbuf,
         const int64_t q0, const int64_t R, const int64_t rows, const int64_t iq3) {
     const int64_t idx = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
@@ -353,10 +358,17 @@ static __global__ void fattn_back_gemm_ds(const fattn_back_params P, const float
     if (i >= rows) {
         return;
     }
-    const float p = S[idx];
+    const float p = S_f16 && P.softcap == 0.0f ? __half2float(S_f16[idx]) : S[idx];
     float g = 0.0f;
     if (p > 0.0f) {
-        g = p*(dP[idx] - Dbuf[h*R + i])*P.scale;
+        if (dP_f16) {
+            const float dP_value = __half2float(dP_f16[idx]);
+            // dP_f16 is in dP_scale units; convert Dbuf from d's scale to the same units.
+            const float D_scaled = Dbuf[h*R + i] * *dP_convert_scale;
+            g = p*(dP_value - D_scaled)*P.scale;
+        } else {
+            g = p*(dP[idx] - Dbuf[h*R + i])*P.scale;
+        }
         if (P.softcap != 0.0f) {
             const float mv = mask
                 ? get_alibi_slope(P.max_bias, static_cast<uint32_t>(h), P.n_head_log2, P.m0, P.m1f) *
@@ -368,8 +380,7 @@ static __global__ void fattn_back_gemm_ds(const fattn_back_params P, const float
     }
 
     if (dP_f16) {
-
-        dP_f16[idx] = __float2half_rn(g * *dP_convert_scale);
+        dP_f16[idx] = __float2half_rn(g);
     } else {
         dP[idx] = g;
     }
@@ -445,21 +456,22 @@ static void fattn_back_gemm_strided_batched(
         const void * A, const int lda, const long long strideA,
         const void * B, const int ldb, const long long strideB,
         const float * beta,
-        float * C, const int ldc, const long long strideC,
-        const int batch_count) {
+        void * C, const int ldc, const long long strideC,
+        const int batch_count, const cudaDataType_t c_type = CUDA_R_32F) {
     if (use_f16) {
         CUBLAS_CHECK(cublasGemmStridedBatchedEx(handle, transa, transb,
             m, n, k,
             alpha, A, CUDA_R_16F, lda, strideA,
                    B, CUDA_R_16F, ldb, strideB,
-            beta,  C, CUDA_R_32F, ldc, strideC,
+            beta,  C, c_type, ldc, strideC,
             batch_count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     } else {
+        GGML_ASSERT(c_type == CUDA_R_32F);
         CUBLAS_CHECK(cublasSgemmStridedBatched(handle, transa, transb,
             m, n, k,
             alpha, (const float *) A, lda, strideA,
                    (const float *) B, ldb, strideB,
-            beta, C, ldc, strideC, batch_count));
+            beta, (float *) C, ldc, strideC, batch_count));
     }
 }
 
@@ -513,10 +525,24 @@ static void fattn_back_gemm(ggml_backend_cuda_context & ctx, const fattn_back_pa
             const int64_t nv = P.DV*P.KV*P.HK*SEQK;
             k_f16.alloc(nk);
             v_f16.alloc(nv);
-            const to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(GGML_TYPE_F32);
-            GGML_ASSERT(to_fp16 != nullptr);
-            to_fp16(k->data, k_f16.get(), P.DK, P.KV, P.HK, SEQK, P.k1, P.k2, P.k3, stream);
-            to_fp16(v->data, v_f16.get(), P.DV, P.KV, P.HK, SEQK, P.v1, P.v2, P.v3, stream);
+            if (ggml_is_contiguous(k)) {
+                const to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
+                GGML_ASSERT(to_fp16 != nullptr);
+                to_fp16(k->data, k_f16.get(), nk, stream);
+            } else {
+                const to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(GGML_TYPE_F32);
+                GGML_ASSERT(to_fp16 != nullptr);
+                to_fp16(k->data, k_f16.get(), P.DK, P.KV, P.HK, SEQK, P.k1, P.k2, P.k3, stream);
+            }
+            if (ggml_is_contiguous(v)) {
+                const to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
+                GGML_ASSERT(to_fp16 != nullptr);
+                to_fp16(v->data, v_f16.get(), nv, stream);
+            } else {
+                const to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(GGML_TYPE_F32);
+                GGML_ASSERT(to_fp16 != nullptr);
+                to_fp16(v->data, v_f16.get(), P.DV, P.KV, P.HK, SEQK, P.v1, P.v2, P.v3, stream);
+            }
             k_data = k_f16.get();
             v_data = v_f16.get();
             k1 = P.DK; k2 = P.DK*P.KV; k3 = P.DK*P.KV*P.HK;
@@ -548,9 +574,15 @@ static void fattn_back_gemm(ggml_backend_cuda_context & ctx, const fattn_back_pa
         const int64_t nd = P.DV*P.HQ*P.N*P.SEQ;
         q_f16.alloc(nq);
         d_f16.alloc(nd);
-        const to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(GGML_TYPE_F32);
-        GGML_ASSERT(to_fp16 != nullptr);
-        to_fp16(q->data, q_f16.get(), P.DK, P.N, P.HQ, P.SEQ, P.q1, P.q2, P.q3, stream);
+        if (ggml_is_contiguous(q)) {
+            const to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
+            GGML_ASSERT(to_fp16 != nullptr);
+            to_fp16(q->data, q_f16.get(), nq, stream);
+        } else {
+            const to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(GGML_TYPE_F32);
+            GGML_ASSERT(to_fp16 != nullptr);
+            to_fp16(q->data, q_f16.get(), P.DK, P.N, P.HQ, P.SEQ, P.q1, P.q2, P.q3, stream);
+        }
         ggml_cuda_f16_scale_convert(d, d_f16.get(), d_scales.ptr, stream);
         CUDA_CHECK(cudaGetLastError());
         q_data = q_f16.get();
@@ -559,7 +591,7 @@ static void fattn_back_gemm(ggml_backend_cuda_context & ctx, const fattn_back_pa
     }
 
     const int64_t R = std::max<int64_t>(1, std::min<int64_t>(P.N, (int64_t(32) << 20) / std::max<int64_t>(1, P.KV*P.HQ)));
-    ggml_cuda_pool_alloc<float> S(ctx.pool(), P.KV*R*P.HQ), dP(ctx.pool(), P.KV*R*P.HQ);
+    ggml_cuda_pool_alloc<float> S(ctx.pool(), P.KV*R*P.HQ), dP(ctx.pool());
     ggml_cuda_pool_alloc<half> S_f16(ctx.pool()), dP_f16(ctx.pool());
     ggml_cuda_pool_alloc<unsigned int> max_v_norm2(ctx.pool());
     ggml_cuda_pool_alloc<float> dP_convert_scale(ctx.pool());
@@ -580,6 +612,8 @@ static void fattn_back_gemm(ggml_backend_cuda_context & ctx, const fattn_back_pa
             max_v_norm2.ptr, d_absmax.ptr, d_scales.ptr, dP_convert_scale.ptr,
             dP_convert_scale.ptr + 1, P.DV, P.scale);
         CUDA_CHECK(cudaGetLastError());
+    } else {
+        dP.alloc(P.KV*R*P.HQ);
     }
     ggml_cuda_pool_alloc<float> Lbuf(ctx.pool(), R*P.HQ), Dbuf(ctx.pool(), R*P.HQ);
     const float host_one = 1.0f, host_zero = 0.0f;
@@ -619,11 +653,15 @@ static void fattn_back_gemm(ggml_backend_cuda_context & ctx, const fattn_back_pa
                 Lbuf.get(), Dbuf.get(), ds, q0, R, iq3);
             for (int64_t g = 0; g < P.rk2; ++g) {
                 const void * dO = offset(d_data, iq3*P.o3 + q0*P.o2 + g*P.DV);
+                // dO is scaled by d_scales[0]; compensate so the half output is directly in dP_scale units.
                 fattn_back_gemm_strided_batched(handle, use_f16, CUBLAS_OP_T, CUBLAS_OP_N,
                     (int) P.KV, (int) rows, (int) P.DV,
-                    alpha_one, offset(v_data, ik3*v3), (int) v1, (long long) v2,
+                    use_f16 ? dP_convert_scale.ptr : alpha_one,
+                    offset(v_data, ik3*v3), (int) v1, (long long) v2,
                           dO, (int) P.o2, (long long) (P.rk2*P.DV),
-                    beta_zero, dP.get() + g*P.KV*R, (int) P.KV, (long long) (P.rk2*P.KV*R), (int) P.HK);
+                    beta_zero, use_f16 ? (void *) (dP_f16.get() + g*P.KV*R) : (void *) (dP.get() + g*P.KV*R),
+                    (int) P.KV, (long long) (P.rk2*P.KV*R), (int) P.HK,
+                    use_f16 ? CUDA_R_16F : CUDA_R_32F);
                 fattn_back_gemm_strided_batched(handle, use_f16, CUBLAS_OP_N, CUBLAS_OP_T,
                     (int) P.DV, (int) P.KV, (int) rows,
                     alpha_dv, dO, (int) P.o2, (long long) (P.rk2*P.DV),
@@ -632,7 +670,8 @@ static void fattn_back_gemm(ggml_backend_cuda_context & ctx, const fattn_back_pa
                     beta_one, dv + ik3*P.HK*P.KV*P.DV, (int) P.DV, (long long) (P.KV*P.DV), (int) P.HK);
             }
             const int64_t n = P.KV*R*P.HQ;
-            fattn_back_gemm_ds<<<(n + 255)/256, 256, 0, stream>>>(P, S.get(), dP.get(),
+            fattn_back_gemm_ds<<<(n + 255)/256, 256, 0, stream>>>(P, S.get(),
+                use_f16 ? S_f16.get() : nullptr, use_f16 ? nullptr : dP.get(),
                 use_f16 ? dP_f16.get() : nullptr,
                 use_f16 ? dP_convert_scale.ptr : nullptr,
                 mask ? (const half *) mask->data : nullptr, Lbuf.get(), Dbuf.get(),
