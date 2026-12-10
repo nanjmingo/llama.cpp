@@ -43,6 +43,13 @@ static __global__ void out_prod_compute_scales(
     scales[3] = 1.0f;
 }
 
+static __global__ void out_prod_set_preconverted_scales(
+        const float * src1_scale, float * scales) {
+    scales[1] = src1_scale == nullptr ? 1.0f : *src1_scale;
+    scales[2] = 0.0f;
+    scales[3] = 1.0f;
+}
+
 static __global__ void k_compute_out_prod_ptrs(
         const float * src0_d, const float * src1_d, float * dst_d,
         const float ** ptrs_a, const float ** ptrs_b, float ** ptrs_c,
@@ -75,7 +82,7 @@ static __global__ void out_prod_convert_src1_tile(
 template<typename compute_t>
 static void ggml_cuda_out_prod_lowp(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const cudaDataType_t data_type,
-        const bool accumulate) {
+        const bool accumulate, const float * preconverted_src1_scale = nullptr) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
@@ -106,7 +113,8 @@ static void ggml_cuda_out_prod_lowp(
     }
 
     GGML_ASSERT(!convert_src0 || (contiguous_quantized_src0 ? to_compute != nullptr : to_compute_nc != nullptr));
-    GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT((src1->type == GGML_TYPE_F32 || src1->type == target_type) &&
+        dst->type == GGML_TYPE_F32);
     GGML_ASSERT(ne01 == ne11);
     GGML_ASSERT(ne0 == ne00 && ne1 == ne10);
     GGML_ASSERT(ne2 % src0->ne[2] == 0 && ne3 % src0->ne[3] == 0);
@@ -119,9 +127,10 @@ static void ggml_cuda_out_prod_lowp(
     const int64_t dps2 = ne2 / ne02;
     const int64_t dps3 = ne3 / ne03;
     const bool src1_T = ggml_is_transposed(src1);
-    const bool convert_src1 = !std::is_same_v<compute_t, float> ||
-        (src1_T ? nb11 : nb10) != sizeof(float) ||
-        (src1_T ? nb10 : nb11) % sizeof(float) != 0;
+    const bool convert_src1 = src1->type != target_type ||
+        (src1_T ? nb11 : nb10) != sizeof(compute_t) ||
+        (src1_T ? nb10 : nb11) % sizeof(compute_t) != 0;
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 || !convert_src1);
     const cublasOperation_t src1_cublas_op = convert_src1 ? CUBLAS_OP_T :
         (src1_T ? CUBLAS_OP_N : CUBLAS_OP_T);
     const float alpha = 1.0f;
@@ -223,17 +232,22 @@ static void ggml_cuda_out_prod_lowp(
 
     constexpr size_t workspace_max = 64ull * 1024 * 1024;
     const int64_t elements_per_row = (convert_src0 ? ne00 : 0) + (convert_src1 ? ne10 : 0);
-    const int64_t rows_per_tile = std::max<int64_t>(1,
+    const int64_t rows_per_tile = elements_per_row == 0 ? ne01 : std::max<int64_t>(1,
         std::min<int64_t>(ne01, workspace_max / (sizeof(compute_t) * elements_per_row)));
     const int64_t src0_tile_elements = convert_src0 ? ne00 * rows_per_tile : 0;
     const int64_t src1_tile_elements = convert_src1 ? ne10 * rows_per_tile : 0;
-    ggml_cuda_pool_alloc<compute_t> workspace(ctx.pool(), src0_tile_elements + src1_tile_elements);
+    ggml_cuda_pool_alloc<compute_t> workspace(ctx.pool());
+    if (src0_tile_elements + src1_tile_elements > 0) {
+        workspace.alloc(src0_tile_elements + src1_tile_elements);
+    }
     compute_t * src0_temp = convert_src0 ? workspace.ptr : nullptr;
     compute_t * src1_temp = convert_src1 ? workspace.ptr + src0_tile_elements : nullptr;
     ggml_cuda_pool_alloc<unsigned int> absmax(ctx.pool());
     ggml_cuda_pool_alloc<float> scales(ctx.pool());
     if constexpr (std::is_same_v<compute_t, half>) {
-        absmax.alloc(1);
+        if (src1->type == GGML_TYPE_F32) {
+            absmax.alloc(1);
+        }
         scales.alloc(4);
     }
 
@@ -241,11 +255,16 @@ static void ggml_cuda_out_prod_lowp(
     const size_t compute_size = sizeof(compute_t);
     const int64_t lda = convert_src0 ? ne00 : nb01 / compute_size;
     const int64_t ldb = convert_src1 ? ne10 :
-        (src1_T ? nb10 : nb11) / sizeof(float);
+        (src1_T ? nb10 : nb11) / sizeof(compute_t);
     cublasPointerMode_t pointer_mode = CUBLAS_POINTER_MODE_HOST;
     if constexpr (std::is_same_v<compute_t, half>) {
         CUBLAS_CHECK(cublasGetPointerMode(handle, &pointer_mode));
         CUBLAS_CHECK(cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_DEVICE));
+        if (src1->type == target_type) {
+            out_prod_set_preconverted_scales<<<1, 1, 0, stream>>>(
+                preconverted_src1_scale, scales.ptr);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 
     for (int64_t i3 = 0; i3 < ne3; ++i3) {
@@ -256,13 +275,15 @@ static void ggml_cuda_out_prod_lowp(
             float * dst_batch = (float *) ((char *) dst->data + i2 * nb2 + i3 * nb3);
 
             if constexpr (std::is_same_v<compute_t, half>) {
-                CUDA_CHECK(cudaMemsetAsync(absmax.ptr, 0, sizeof(unsigned int), stream));
-                const int nblocks = (int) std::min<int64_t>(ne11, 4096);
-                out_prod_absmax_src1<<<nblocks, threads, 0, stream>>>(
-                    src1_batch, ne11, ne10, nb10, nb11, absmax.ptr);
-                CUDA_CHECK(cudaGetLastError());
-                out_prod_compute_scales<<<1, 1, 0, stream>>>(absmax.ptr, scales.ptr);
-                CUDA_CHECK(cudaGetLastError());
+                if (src1->type == GGML_TYPE_F32) {
+                    CUDA_CHECK(cudaMemsetAsync(absmax.ptr, 0, sizeof(unsigned int), stream));
+                    const int nblocks = (int) std::min<int64_t>(ne11, 4096);
+                    out_prod_absmax_src1<<<nblocks, threads, 0, stream>>>(
+                        src1_batch, ne11, ne10, nb10, nb11, absmax.ptr);
+                    CUDA_CHECK(cudaGetLastError());
+                    out_prod_compute_scales<<<1, 1, 0, stream>>>(absmax.ptr, scales.ptr);
+                    CUDA_CHECK(cudaGetLastError());
+                }
             }
 
             for (int64_t row_begin = 0; row_begin < ne01; row_begin += rows_per_tile) {
@@ -362,6 +383,15 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst, cons
     }
 
     ggml_cuda_out_prod_lowp<float>(ctx, dst, CUDA_R_32F, accumulate);
+}
+
+void ggml_cuda_out_prod_f16_scaled(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool accumulate,
+        const float * src1_scale) {
+    GGML_ASSERT(dst->src[1]->type == GGML_TYPE_F16);
+    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F16 || ggml_is_quantized(dst->src[0]->type));
+    GGML_ASSERT(fast_fp16_hardware_available(ggml_cuda_info().devices[ctx.device].cc));
+    ggml_cuda_out_prod_lowp<half>(ctx, dst, CUDA_R_16F, accumulate, src1_scale);
 }
 
 template<typename src_t, typename lowp_t>

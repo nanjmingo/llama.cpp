@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "cub-compat.cuh"
 
@@ -21,7 +22,26 @@ static __global__ void ggml_cuda_fused_linear_ce_init_kernel(
     }
 }
 
-template <int ITEMS_PER_THREAD>
+struct ggml_cuda_fce_softmax_pair {
+    float max_value;
+    float sum_exp;
+};
+
+struct ggml_cuda_fce_softmax_pair_reduce {
+    __device__ __forceinline__ ggml_cuda_fce_softmax_pair operator()(
+            const ggml_cuda_fce_softmax_pair & a,
+            const ggml_cuda_fce_softmax_pair & b) const {
+        if (a.max_value == -INFINITY) return b;
+        if (b.max_value == -INFINITY) return a;
+        const float max_value = fmaxf(a.max_value, b.max_value);
+        return {
+            max_value,
+            a.sum_exp * expf(a.max_value - max_value) +
+                b.sum_exp * expf(b.max_value - max_value),
+        };
+    }
+};
+
 static __global__ void ggml_cuda_fused_linear_ce_lse_update_kernel(
         const float * logits,
         const int32_t * labels,
@@ -40,11 +60,11 @@ static __global__ void ggml_cuda_fused_linear_ce_lse_update_kernel(
 
 #ifdef GGML_CUDA_USE_CUB
     using BlockReduce = cub::BlockReduce<
-        float, GGML_CUDA_FUSED_LINEAR_CE_THREADS, cub::BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY>;
+        ggml_cuda_fce_softmax_pair, GGML_CUDA_FUSED_LINEAR_CE_THREADS,
+        cub::BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY>;
     __shared__ typename BlockReduce::TempStorage reduce_storage;
-    __shared__ float shared_tile_max;
 #else
-    __shared__ float shared[GGML_CUDA_FUSED_LINEAR_CE_THREADS];
+    __shared__ ggml_cuda_fce_softmax_pair shared[GGML_CUDA_FUSED_LINEAR_CE_THREADS];
 #endif // GGML_CUDA_USE_CUB
     __shared__ float shared_target_logit;
 
@@ -53,74 +73,52 @@ static __global__ void ggml_cuda_fused_linear_ce_lse_update_kernel(
     const int64_t target_index =
         label >= vocab_start && label < vocab_start + n_vocab_tile ? label - vocab_start : -1;
 
-    // Retain transformed logits in registers so max and sum share one read.
-    float values[ITEMS_PER_THREAD];
-    float local_max = -INFINITY;
-#pragma unroll
-    for (int item = 0; item < ITEMS_PER_THREAD; ++item) {
-        const int64_t vocab = (int64_t) threadIdx.x + (int64_t) item * blockDim.x;
-        float value = -INFINITY;
-        if (vocab < n_vocab_tile) {
-            const float raw = row[vocab];
-            value = softcap > 0.0f ? softcap * tanhf(raw / softcap) : raw;
-            local_max = fmaxf(local_max, value);
-            if (vocab == target_index) {
-                shared_target_logit = value;
-            }
+    // Each thread streams its strided logits through an online (max, sum-exp)
+    // accumulator. No per-thread logits array or second VRAM read is required.
+    ggml_cuda_fce_softmax_pair local = { -INFINITY, 0.0f };
+    for (int64_t vocab = threadIdx.x; vocab < n_vocab_tile; vocab += blockDim.x) {
+        const float raw = row[vocab];
+        const float value = softcap > 0.0f ? softcap * tanhf(raw / softcap) : raw;
+        if (vocab == target_index) {
+            shared_target_logit = value;
         }
-        values[item] = value;
-    }
-
-#ifdef GGML_CUDA_USE_CUB
-    const float block_max = BlockReduce(reduce_storage).Reduce(
-        local_max, ggml_cuda_cub_max_op<float>{});
-    if (threadIdx.x == 0) {
-        shared_tile_max = block_max;
+        if (value == -INFINITY) {
+            continue;
+        }
+        if (local.max_value == -INFINITY) {
+            local.max_value = value;
+            local.sum_exp = 1.0f;
+        } else {
+            const float new_max = fmaxf(local.max_value, value);
+            local.sum_exp = local.sum_exp * expf(local.max_value - new_max) +
+                expf(value - new_max);
+            local.max_value = new_max;
+        }
     }
     __syncthreads();
-    const float tile_max = shared_tile_max;
+
+#ifdef GGML_CUDA_USE_CUB
+    const ggml_cuda_fce_softmax_pair tile =
+        BlockReduce(reduce_storage).Reduce(local, ggml_cuda_fce_softmax_pair_reduce{});
 #else
-    shared[threadIdx.x] = local_max;
+    shared[threadIdx.x] = local;
     __syncthreads();
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
         if (threadIdx.x < stride) {
-            shared[threadIdx.x] = fmaxf(shared[threadIdx.x], shared[threadIdx.x + stride]);
+            shared[threadIdx.x] = ggml_cuda_fce_softmax_pair_reduce{}(
+                shared[threadIdx.x], shared[threadIdx.x + stride]);
         }
         __syncthreads();
     }
-    const float tile_max = shared[0];
-#endif // GGML_CUDA_USE_CUB
-
-    float local_sum = 0.0f;
-#pragma unroll
-    for (int item = 0; item < ITEMS_PER_THREAD; ++item) {
-        const int64_t vocab = (int64_t) threadIdx.x + (int64_t) item * blockDim.x;
-        if (vocab < n_vocab_tile) {
-            local_sum += expf(values[item] - tile_max);
-        }
-    }
-
-#ifdef GGML_CUDA_USE_CUB
-    const float tile_sum = BlockReduce(reduce_storage).Sum(local_sum);
-#else
-    shared[threadIdx.x] = local_sum;
-    __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            shared[threadIdx.x] += shared[threadIdx.x + stride];
-        }
-        __syncthreads();
-    }
-    const float tile_sum = shared[0];
+    const ggml_cuda_fce_softmax_pair tile = shared[0];
 #endif // GGML_CUDA_USE_CUB
 
     if (threadIdx.x == 0) {
-        const float old_max = running_max[token];
-        const float new_max = fmaxf(old_max, tile_max);
-        running_sum[token] = running_sum[token] * expf(old_max - new_max) +
-            tile_sum * expf(tile_max - new_max);
-        running_max[token] = new_max;
-
+        const ggml_cuda_fce_softmax_pair previous = { running_max[token], running_sum[token] };
+        const ggml_cuda_fce_softmax_pair merged =
+            ggml_cuda_fce_softmax_pair_reduce{}(previous, tile);
+        running_max[token] = merged.max_value;
+        running_sum[token] = merged.sum_exp;
         if (target_index >= 0) {
             target_logit[token] = shared_target_logit;
         }
@@ -155,8 +153,37 @@ static __global__ void ggml_cuda_fused_linear_ce_finish_kernel(
     stats[n_tokens + token] = lse;
 }
 
+static __global__ void ggml_cuda_fused_linear_ce_dlogits_scale_kernel(
+        const float * weights, const float * token_grad, const int64_t n_tokens,
+        float * scale) {
+    __shared__ float shared[GGML_CUDA_FUSED_LINEAR_CE_THREADS];
+    float value_max = 0.0f;
+    for (int64_t token = threadIdx.x; token < n_tokens; token += blockDim.x) {
+        float value = fabsf(weights[token] * token_grad[token]);
+        if (!isfinite(value)) {
+            value = FLT_MAX;
+        }
+        value_max = fmaxf(value_max, value);
+    }
+    shared[threadIdx.x] = value_max;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            shared[threadIdx.x] = fmaxf(shared[threadIdx.x], shared[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        // |p - 1_y| and the softcap derivative are both bounded by one.
+        // Use one when all gradients are zero to keep the later division finite.
+        scale[0] = shared[0] > 0.0f && isfinite(shared[0]) ? shared[0] : 1.0f;
+    }
+}
+
+template <typename output_t>
 static __global__ void ggml_cuda_fused_linear_ce_logits_to_grad_kernel(
-        float * logits,
+        const float * logits,
+        output_t * d_logits,
         const int32_t * labels,
         const float * weights,
         const float * token_grad,
@@ -165,16 +192,25 @@ static __global__ void ggml_cuda_fused_linear_ce_logits_to_grad_kernel(
         int64_t n_tokens,
         int64_t vocab_start,
         int64_t n_vocab,
-        float softcap) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t n = n_vocab_tile * n_tokens;
-    if (i >= n) return;
-    const int64_t token = i / n_vocab_tile;
-    const int64_t vocab = vocab_start + i % n_vocab_tile;
+        float softcap,
+        const float * d_logits_scale) {
+    // x spans vocabulary and y spans tokens: no 64-bit division or modulo
+    // is needed to recover coordinates from a flattened element index.
+    const int64_t vocab = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t token_block = (int64_t) blockIdx.y +
+        (int64_t) blockIdx.z * gridDim.y;
+    const int64_t token = token_block * blockDim.y + threadIdx.y;
+    if (vocab >= n_vocab_tile || token >= n_tokens) return;
+
+    const int64_t i = token * n_vocab_tile + vocab;
     const int32_t label = labels[token];
     const float row_weight = weights[token];
     if (label < 0 || label >= n_vocab || row_weight == 0.0f || token_grad[token] == 0.0f) {
-        logits[i] = 0.0f;
+        if constexpr (std::is_same_v<output_t, half>) {
+            d_logits[i] = __float2half_rn(0.0f);
+        } else {
+            d_logits[i] = 0.0f;
+        }
         return;
     }
 
@@ -187,9 +223,15 @@ static __global__ void ggml_cuda_fused_linear_ce_logits_to_grad_kernel(
         derivative = 1.0f - tanh_logit * tanh_logit;
     }
     const float probability = expf(logit - lse[token]);
-    logits[i] = (probability - (vocab == label ? 1.0f : 0.0f)) *
+    const float grad_value = (probability - (vocab_start + vocab == label ? 1.0f : 0.0f)) *
         row_weight * token_grad[token] * derivative;
+    if constexpr (std::is_same_v<output_t, half>) {
+        d_logits[i] = __float2half_rn(grad_value / *d_logits_scale);
+    } else {
+        d_logits[i] = grad_value;
+    }
 }
+
 
 static void ggml_cuda_fused_linear_ce_make_tiles(
         const ggml_tensor * weight,
@@ -259,55 +301,11 @@ void ggml_cuda_fused_linear_cross_entropy(ggml_backend_cuda_context & ctx, ggml_
 
         ggml_cuda_mul_mat_for_fused_linear_cross_entropy(ctx, &weight_tile, input, &logits_tile);
         const int blocks = (int) n_tokens;
-        const int items_per_thread = (int) ((n_vocab_tile + GGML_CUDA_FUSED_LINEAR_CE_THREADS - 1) /
-            GGML_CUDA_FUSED_LINEAR_CE_THREADS);
-        GGML_ASSERT(items_per_thread >= 1 && items_per_thread <= 32);
-#define GGML_CUDA_FCE_LSE_UPDATE_CASE(N) \
-        case N: \
-            ggml_cuda_fused_linear_ce_lse_update_kernel<N><<< \
-                blocks, GGML_CUDA_FUSED_LINEAR_CE_THREADS, 0, stream>>>( \
-                    logits.ptr, (const int32_t *) labels->data, (const float *) weights->data, \
-                    running_max.ptr, running_sum.ptr, target_logit.ptr, \
-                    n_vocab_tile, n_tokens, vocab_start, softcap); \
-            break
-        switch (items_per_thread) {
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(1);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(2);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(3);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(4);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(5);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(6);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(7);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(8);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(9);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(10);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(11);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(12);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(13);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(14);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(15);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(16);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(17);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(18);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(19);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(20);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(21);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(22);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(23);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(24);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(25);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(26);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(27);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(28);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(29);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(30);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(31);
-            GGML_CUDA_FCE_LSE_UPDATE_CASE(32);
-            default:
-                GGML_ASSERT(false);
-                break;
-        }
-#undef GGML_CUDA_FCE_LSE_UPDATE_CASE
+        ggml_cuda_fused_linear_ce_lse_update_kernel<<<
+            blocks, GGML_CUDA_FUSED_LINEAR_CE_THREADS, 0, stream>>>(
+                logits.ptr, (const int32_t *) labels->data, (const float *) weights->data,
+                running_max.ptr, running_sum.ptr, target_logit.ptr,
+                n_vocab_tile, n_tokens, vocab_start, softcap);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -335,7 +333,25 @@ void ggml_cuda_fused_linear_cross_entropy_back(ggml_backend_cuda_context & ctx, 
     const float softcap = ggml_get_op_params_f32(dst, 12);
     GGML_ASSERT(vocab_chunk > 0);
 
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    constexpr size_t f16_d_logits_workspace_max = 64ull * 1024 * 1024;
+    const size_t f16_d_logits_size = (size_t) vocab_chunk * (size_t) n_tokens * sizeof(half);
+    const bool use_f16_d_logits = fast_fp16_hardware_available(cc) &&
+        f16_d_logits_size <= f16_d_logits_workspace_max &&
+        (weight->type == GGML_TYPE_F16 || ggml_is_quantized(weight->type));
+
     ggml_cuda_pool_alloc<float> logits(ctx.pool(), (size_t) vocab_chunk * (size_t) n_tokens);
+    ggml_cuda_pool_alloc<half> d_logits_f16(ctx.pool());
+    ggml_cuda_pool_alloc<float> d_logits_scale(ctx.pool());
+    if (use_f16_d_logits) {
+        d_logits_f16.alloc((size_t) vocab_chunk * (size_t) n_tokens);
+        d_logits_scale.alloc(1);
+        ggml_cuda_fused_linear_ce_dlogits_scale_kernel<<<1, GGML_CUDA_FUSED_LINEAR_CE_THREADS, 0, ctx.stream()>>>(
+            (const float *) weights->data, (const float *) grad->data,
+            n_tokens, d_logits_scale.ptr);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
     const cudaStream_t stream = ctx.stream();
 
     for (int64_t vocab_start = 0; vocab_start < n_vocab; vocab_start += vocab_chunk) {
@@ -347,25 +363,40 @@ void ggml_cuda_fused_linear_cross_entropy_back(ggml_backend_cuda_context & ctx, 
             weight, input, dst, vocab_start, n_vocab_tile, logits.ptr, weight_tile, logits_tile);
 
         ggml_cuda_mul_mat_for_fused_linear_cross_entropy(ctx, &weight_tile, input, &logits_tile);
-        const int64_t n_logits = n_vocab_tile * n_tokens;
-        const int grad_blocks = (int) ((n_logits + 255) / 256);
-        ggml_cuda_fused_linear_ce_logits_to_grad_kernel<<<grad_blocks, 256, 0, stream>>>(
-            logits.ptr, (const int32_t *) labels->data, (const float *) weights->data,
-            (const float *) grad->data, (const float *) stats->data + n_tokens,
-            n_vocab_tile, n_tokens, vocab_start, n_vocab, softcap);
+        const dim3 grad_block(32, 8);
+        const uint64_t token_blocks = (uint64_t) ((n_tokens + grad_block.y - 1) / grad_block.y);
+        const unsigned int grad_grid_y = (unsigned int) std::min<uint64_t>(token_blocks, 65535);
+        const unsigned int grad_grid_z = (unsigned int) ((token_blocks + grad_grid_y - 1) / grad_grid_y);
+        const dim3 grad_grid(
+            (unsigned int) ((n_vocab_tile + grad_block.x - 1) / grad_block.x),
+            grad_grid_y, grad_grid_z);
+        if (use_f16_d_logits) {
+            ggml_cuda_fused_linear_ce_logits_to_grad_kernel<<<grad_grid, grad_block, 0, stream>>>(
+                logits.ptr, d_logits_f16.ptr, (const int32_t *) labels->data,
+                (const float *) weights->data, (const float *) grad->data,
+                (const float *) stats->data + n_tokens,
+                n_vocab_tile, n_tokens, vocab_start, n_vocab, softcap, d_logits_scale.ptr);
+        } else {
+            ggml_cuda_fused_linear_ce_logits_to_grad_kernel<<<grad_grid, grad_block, 0, stream>>>(
+                logits.ptr, logits.ptr, (const int32_t *) labels->data,
+                (const float *) weights->data, (const float *) grad->data,
+                (const float *) stats->data + n_tokens,
+                n_vocab_tile, n_tokens, vocab_start, n_vocab, softcap, nullptr);
+        }
         CUDA_CHECK(cudaGetLastError());
 
         ggml_tensor logits_transposed = {};
-        logits_transposed.type = GGML_TYPE_F32;
+        logits_transposed.type = use_f16_d_logits ? GGML_TYPE_F16 : GGML_TYPE_F32;
         logits_transposed.ne[0] = n_tokens;
         logits_transposed.ne[1] = n_vocab_tile;
         logits_transposed.ne[2] = 1;
         logits_transposed.ne[3] = 1;
-        logits_transposed.nb[0] = (size_t) n_vocab_tile * sizeof(float);
-        logits_transposed.nb[1] = sizeof(float);
+        const size_t d_logits_type_size = use_f16_d_logits ? sizeof(half) : sizeof(float);
+        logits_transposed.nb[0] = (size_t) n_vocab_tile * d_logits_type_size;
+        logits_transposed.nb[1] = d_logits_type_size;
         logits_transposed.nb[2] = logits_transposed.nb[0] * (size_t) n_tokens;
         logits_transposed.nb[3] = logits_transposed.nb[2];
-        logits_transposed.data = logits.ptr;
+        logits_transposed.data = use_f16_d_logits ? (void *) d_logits_f16.ptr : (void *) logits.ptr;
 
         GGML_ASSERT(weight_tile.ne[1] == logits_transposed.ne[1]);
         GGML_ASSERT(weight_tile.ne[0] == n_embd);
@@ -387,6 +418,11 @@ void ggml_cuda_fused_linear_cross_entropy_back(ggml_backend_cuda_context & ctx, 
         grad_input_desc.nb[3] = grad_input_desc.nb[2];
         grad_input_desc.data = dst->data;
 
-        ggml_cuda_out_prod(ctx, &grad_input_desc, vocab_start != 0);
+        if (use_f16_d_logits) {
+            ggml_cuda_out_prod_f16_scaled(
+                ctx, &grad_input_desc, vocab_start != 0, d_logits_scale.ptr);
+        } else {
+            ggml_cuda_out_prod(ctx, &grad_input_desc, vocab_start != 0);
+        }
     }
 }
