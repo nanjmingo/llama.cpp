@@ -501,8 +501,7 @@ static __global__ void k_get_rows_back_float_batch(
         return;
     }
 
-    ggml_cuda_pdl_sync();
-
+    // This kernel is launched without PDL, so stream ordering already guarantees input readiness.
     // Both grid.y and grid.z are clamped to CUDA grid limits, so stride over rows and batches.
     for (int64_t batch = blockIdx.z; batch < nbatch; batch += gridDim.z) {
         const float * grad_batch = grad + batch*nrows_grad*ncols;
@@ -523,6 +522,11 @@ static __global__ void k_get_rows_back_float_batch(
         }
     }
 }
+
+static __global__ void k_get_rows_back_float_batch_atomic(
+        const float * __restrict__ grad, const int32_t * __restrict__ rows, float * dst,
+        const int64_t ncols, const int64_t nrows_grad, const int64_t nrows_dst, const int64_t nbatch,
+        const int64_t s_rows0, const int64_t s_rows1);
 
 void ggml_cuda_op_get_rows_back_batch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0]; // gradients of forward pass output
@@ -550,13 +554,34 @@ void ggml_cuda_op_get_rows_back_batch(ggml_backend_cuda_context & ctx, ggml_tens
 
     const dim3 block_dims(CUDA_GET_ROWS_BACK_BLOCK_SIZE, 1, 1);
     const int block_num_x = (ne00 + CUDA_GET_ROWS_BACK_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BACK_BLOCK_SIZE;
-    const dim3 block_nums(
-        block_num_x,
-        MIN(ne1, (int64_t)UINT16_MAX),
-        MIN(nbatch, (int64_t)UINT16_MAX));
 
-    k_get_rows_back_float_batch<<<block_nums, block_dims, 0, stream>>>(src0_d, src1_d, dst_d,
-        ne00, ne10, ne1, nbatch, nb10/sizeof(int32_t), nb11/sizeof(int32_t));
+    if (ne1 > 256) {
+        // For a large destination vocabulary, scatter each gradient row instead of
+        // scanning every source row once for every destination row.
+        CUDA_CHECK(cudaMemsetAsync(dst_d, 0, ggml_nbytes(dst), stream));
+
+        if (ne00 == 0 || ne10 == 0 || nbatch == 0) {
+            return;
+        }
+
+        const dim3 block_nums(
+            block_num_x,
+            MIN(ne10, (int64_t) UINT16_MAX),
+            MIN(nbatch, (int64_t) UINT16_MAX));
+
+        k_get_rows_back_float_batch_atomic<<<block_nums, block_dims, 0, stream>>>(src0_d, src1_d, dst_d,
+            ne00, ne10, ne1, nbatch, nb10/sizeof(int32_t), nb11/sizeof(int32_t));
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        const dim3 block_nums(
+            block_num_x,
+            MIN(ne1, (int64_t) UINT16_MAX),
+            MIN(nbatch, (int64_t) UINT16_MAX));
+
+        k_get_rows_back_float_batch<<<block_nums, block_dims, 0, stream>>>(src0_d, src1_d, dst_d,
+            ne00, ne10, ne1, nbatch, nb10/sizeof(int32_t), nb11/sizeof(int32_t));
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 static __global__ void k_get_rows_f32_f16_scaled(
@@ -593,4 +618,31 @@ void get_rows_cuda_f16_scaled_f32(
     k_get_rows_f32_f16_scaled<<<grid_dims, block_dims, 0, stream>>>(
         src0_d, src1_d, dst_d, ne00, ne01, nb01, nb02, ne10, scale);
     CUDA_CHECK(cudaGetLastError());
+}
+
+static __global__ void k_get_rows_back_float_batch_atomic(
+        const float * __restrict__ grad, const int32_t * __restrict__ rows, float * dst,
+        const int64_t ncols, const int64_t nrows_grad, const int64_t nrows_dst, const int64_t nbatch,
+        const int64_t s_rows0, const int64_t s_rows1) {
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (col >= ncols) {
+        return;
+    }
+
+    // Grid.y and grid.z are capped at CUDA grid limits; stride over rows and batches.
+    for (int64_t batch = blockIdx.z; batch < nbatch; batch += gridDim.z) {
+        const float * grad_batch = grad + batch * nrows_grad * ncols;
+        const int32_t * rows_batch = rows + batch * s_rows1;
+        float * dst_batch = dst + batch * nrows_dst * ncols;
+
+        for (int64_t i = blockIdx.y; i < nrows_grad; i += gridDim.y) {
+            const int64_t dst_row = rows_batch[i * s_rows0];
+            if (dst_row < 0 || dst_row >= nrows_dst) {
+                continue;
+            }
+
+            atomicAdd(&dst_batch[dst_row * ncols + col], grad_batch[i * ncols + col]);
+        }
+    }
 }
