@@ -100,14 +100,143 @@ static __global__ void opt_step_adamw_mixed(
     }
 }
 
+// Load/store four consecutive values using naturally aligned vector memory operations.
+template<ggml_type type>
+static __device__ __forceinline__ float4 opt_adamw_load4(const void * data, const int64_t vector_index) {
+    if constexpr (type == GGML_TYPE_F32) {
+        return reinterpret_cast<const float4 *>(data)[vector_index];
+    } else if constexpr (type == GGML_TYPE_F16) {
+        const half2 * values = reinterpret_cast<const half2 *>(data) + 2 * vector_index;
+        const float2 lo = __half22float2(values[0]);
+        const float2 hi = __half22float2(values[1]);
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    } else {
+        static_assert(type == GGML_TYPE_BF16, "unsupported AdamW tensor type");
+        const uint2 packed = reinterpret_cast<const uint2 *>(data)[vector_index];
+        return make_float4(
+            __uint_as_float((packed.x & 0xffffu) << 16),
+            __uint_as_float(packed.x & 0xffff0000u),
+            __uint_as_float((packed.y & 0xffffu) << 16),
+            __uint_as_float(packed.y & 0xffff0000u));
+    }
+}
+
+static __device__ __forceinline__ uint32_t opt_adamw_bf16_pack2(const float a, const float b) {
+    uint32_t bits_a = __float_as_uint(a);
+    uint32_t bits_b = __float_as_uint(b);
+    bits_a += 0x7fffu + ((bits_a >> 16) & 1);
+    bits_b += 0x7fffu + ((bits_b >> 16) & 1);
+    return (bits_a >> 16) | ((bits_b >> 16) << 16);
+}
+
+template<ggml_type type>
+static __device__ __forceinline__ void opt_adamw_store4(void * data, const int64_t vector_index, const float4 value) {
+    if constexpr (type == GGML_TYPE_F32) {
+        reinterpret_cast<float4 *>(data)[vector_index] = value;
+    } else if constexpr (type == GGML_TYPE_F16) {
+        half2 * values = reinterpret_cast<half2 *>(data) + 2 * vector_index;
+        values[0] = __floats2half2_rn(value.x, value.y);
+        values[1] = __floats2half2_rn(value.z, value.w);
+    } else {
+        static_assert(type == GGML_TYPE_BF16, "unsupported AdamW tensor type");
+        uint2 packed;
+        packed.x = opt_adamw_bf16_pack2(value.x, value.y);
+        packed.y = opt_adamw_bf16_pack2(value.z, value.w);
+        reinterpret_cast<uint2 *>(data)[vector_index] = packed;
+    }
+}
+
+static __device__ __forceinline__ void opt_adamw_update_value(
+        float & w, const float g, float & m, float & v,
+        const float alpha, const float beta1, const float beta2, const float eps,
+        const float wd, const float beta1h, const float beta2h) {
+    m = m * beta1 + g * (1.0f - beta1);
+    v = v * beta2 + g * g * (1.0f - beta2);
+    const float mh = m * beta1h;
+    const float vh = sqrtf(v * beta2h) + eps;
+    w = w * (1.0f - alpha * wd) - alpha * mh / vh;
+}
+
+template<ggml_type weight_type, ggml_type state_type>
+static __global__ void opt_step_adamw_mixed_vec4(
+        void * __restrict__ weights,
+        const float * __restrict__ grad,
+        void * __restrict__ moment_m,
+        void * __restrict__ moment_v,
+        const float * __restrict__ pars,
+        const int64_t n) {
+    const int64_t vector_index = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t i = vector_index * 4;
+    if (i >= n) {
+        return;
+    }
+
+    const float alpha  = pars[0];
+    const float beta1  = pars[1];
+    const float beta2  = pars[2];
+    const float eps    = pars[3];
+    const float wd     = pars[4];
+    const float beta1h = pars[5];
+    const float beta2h = pars[6];
+
+    if (n - i >= 4) {
+        float4 w = opt_adamw_load4<weight_type>(weights, vector_index);
+        const float4 g = reinterpret_cast<const float4 *>(grad)[vector_index];
+        float4 m = opt_adamw_load4<state_type>(moment_m, vector_index);
+        float4 v = opt_adamw_load4<state_type>(moment_v, vector_index);
+
+        opt_adamw_update_value(w.x, g.x, m.x, v.x, alpha, beta1, beta2, eps, wd, beta1h, beta2h);
+        opt_adamw_update_value(w.y, g.y, m.y, v.y, alpha, beta1, beta2, eps, wd, beta1h, beta2h);
+        opt_adamw_update_value(w.z, g.z, m.z, v.z, alpha, beta1, beta2, eps, wd, beta1h, beta2h);
+        opt_adamw_update_value(w.w, g.w, m.w, v.w, alpha, beta1, beta2, eps, wd, beta1h, beta2h);
+
+        opt_adamw_store4<weight_type>(weights, vector_index, w);
+        opt_adamw_store4<state_type>(moment_m, vector_index, m);
+        opt_adamw_store4<state_type>(moment_v, vector_index, v);
+    } else {
+        // The final one to three elements use the scalar path to avoid over-reading.
+        for (int j = 0; j < 4 && j < n - i; ++j) {
+            const int64_t index = i + j;
+            float w = opt_adamw_load<weight_type>(weights, index);
+            const float g = grad[index];
+            float m = opt_adamw_load<state_type>(moment_m, index);
+            float v = opt_adamw_load<state_type>(moment_v, index);
+            opt_adamw_update_value(w, g, m, v, alpha, beta1, beta2, eps, wd, beta1h, beta2h);
+            opt_adamw_store<weight_type>(weights, index, w);
+            opt_adamw_store<state_type>(moment_m, index, m);
+            opt_adamw_store<state_type>(moment_v, index, v);
+        }
+    }
+}
+
+template<ggml_type type>
+static bool opt_adamw_vector_aligned(const void * data) {
+    constexpr uintptr_t alignment = type == GGML_TYPE_F32 ? alignof(float4) :
+                                    type == GGML_TYPE_F16 ? alignof(half2) : alignof(uint2);
+    return (reinterpret_cast<uintptr_t>(data) % alignment) == 0;
+}
+
 template<ggml_type weight_type, ggml_type state_type>
 static void opt_step_adamw_mixed_cuda(
         void * weights, const float * grad, void * moment_m, void * moment_v,
         const float * pars, const int64_t n, cudaStream_t stream) {
     const dim3 block_dims(CUDA_OPT_STEP_ADAMW_BLOCK_SIZE, 1, 1);
-    const dim3 block_nums((n + CUDA_OPT_STEP_ADAMW_BLOCK_SIZE - 1) / CUDA_OPT_STEP_ADAMW_BLOCK_SIZE, 1, 1);
-    opt_step_adamw_mixed<weight_type, state_type><<<block_nums, block_dims, 0, stream>>>(
-        weights, grad, moment_m, moment_v, pars, n);
+    const bool vector_aligned = n >= 4 &&
+        (reinterpret_cast<uintptr_t>(grad) % alignof(float4)) == 0 &&
+        opt_adamw_vector_aligned<weight_type>(weights) &&
+        opt_adamw_vector_aligned<state_type>(moment_m) &&
+        opt_adamw_vector_aligned<state_type>(moment_v);
+
+    if (vector_aligned) {
+        const int64_t vector_count = n / 4 + (n % 4 != 0);
+        const dim3 block_nums((vector_count + CUDA_OPT_STEP_ADAMW_BLOCK_SIZE - 1) / CUDA_OPT_STEP_ADAMW_BLOCK_SIZE, 1, 1);
+        opt_step_adamw_mixed_vec4<weight_type, state_type><<<block_nums, block_dims, 0, stream>>>(
+            weights, grad, moment_m, moment_v, pars, n);
+    } else {
+        const dim3 block_nums((n + CUDA_OPT_STEP_ADAMW_BLOCK_SIZE - 1) / CUDA_OPT_STEP_ADAMW_BLOCK_SIZE, 1, 1);
+        opt_step_adamw_mixed<weight_type, state_type><<<block_nums, block_dims, 0, stream>>>(
+            weights, grad, moment_m, moment_v, pars, n);
+    }
 }
 
 template<ggml_type weight_type>
