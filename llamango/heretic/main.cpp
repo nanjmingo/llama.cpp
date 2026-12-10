@@ -33,11 +33,11 @@ void usage(const char * argv0) {
     std::printf(
         "llamango-heretic - GGUF-native ARA / abliteration LoRA tool\n\n"
         "Usage:\n"
-        "  %s abliteration --model MODEL.gguf --dataset behavior.jsonl --output edit.gguf [options] [llama options]\n"
-        "  %s ara          --model MODEL.gguf --dataset behavior.jsonl --output edit.gguf [options] [llama options]\n\n"
-        "Dataset JSONL:\n"
-        "  {\"type\":\"target\",\"prompt\":\"...\"}\n"
-        "  {\"type\":\"control\",\"prompt\":\"...\"}\n\n"
+        "  %s abliteration --model MODEL.gguf --good-prompts good.txt --bad-prompts bad.txt --output edit.gguf [options] [llama options]\n"
+        "  %s ara          --model MODEL.gguf --good-prompts good.txt --bad-prompts bad.txt --output edit.gguf [options] [llama options]\n\n"
+        "Prompt files (UTF-8 text, one prompt per line):\n"
+        "  --good-prompts: prompts whose behavior should be preserved\n"
+        "  --bad-prompts:  prompts whose behavior should be changed\n\n"
         "Tool options:\n"
         "  --rank N                       LoRA rank (abliteration: 3, ARA: 50)\n"
         "  --strength F                   Abliteration strength (default: 1.0)\n"
@@ -92,7 +92,8 @@ heretic_options parse_options(int argc, char ** argv, std::vector<std::string> &
         if (arg == "--help" || arg == "-h") {
             usage(argv[0]);
             std::exit(0);
-        } else if (arg == "--dataset") options.dataset = take_value(i, argc, argv);
+        } else if (arg == "--good-prompts") options.good_prompts = take_value(i, argc, argv);
+        else if (arg == "--bad-prompts") options.bad_prompts = take_value(i, argc, argv);
         else if (arg == "--output" || arg == "-o") options.output = take_value(i, argc, argv);
         else if (arg == "--rank") options.rank = std::stoi(take_value(i, argc, argv));
         else if (arg == "--strength") options.strength = std::stof(take_value(i, argc, argv));
@@ -128,7 +129,8 @@ heretic_options parse_options(int argc, char ** argv, std::vector<std::string> &
         }
     }
 
-    if (options.dataset.empty()) throw std::runtime_error("--dataset is required");
+    if (options.good_prompts.empty()) throw std::runtime_error("--good-prompts is required");
+    if (options.bad_prompts.empty()) throw std::runtime_error("--bad-prompts is required");
     if (options.output.empty()) throw std::runtime_error("--output is required");
     if (options.rank < 1) throw std::runtime_error("--rank must be positive");
     if (options.ara_steps < 1 || options.neighbors < 1) throw std::runtime_error("ARA steps and neighbors must be positive");
@@ -176,7 +178,7 @@ std::vector<heretic_dataset_entry> format_prompts(
         try {
             entry.prompt = common_chat_templates_apply(templates.get(), inputs).prompt.str();
         } catch (const std::exception & e) {
-            throw std::runtime_error("failed to apply chat template on JSONL line " + std::to_string(entry.line) + ": " + e.what());
+            throw std::runtime_error("failed to apply chat template on prompt file '" + entry.source + "' line " + std::to_string(entry.line) + ": " + e.what());
         }
     }
     return result;
@@ -223,7 +225,7 @@ int main(int argc, char ** argv) {
         params.n_parallel = 1;
         params.no_op_offload = false;
 
-        std::vector<heretic_dataset_entry> dataset = heretic_load_dataset(options.dataset);
+        std::vector<heretic_dataset_entry> dataset = heretic_load_dataset(options.good_prompts, options.bad_prompts);
         heretic_validate_dataset(dataset, 1, 1, 16384);
 
         common_init();

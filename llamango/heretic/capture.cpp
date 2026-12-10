@@ -72,17 +72,17 @@ bool ara_eval_callback(ggml_tensor * tensor, bool ask, void * userdata) {
 bool decode_prompt(llama_model * model, llama_context * context, const heretic_dataset_entry & entry, int32_t & token_count, std::string & error) {
     std::vector<llama_token> tokens = common_tokenize(llama_model_get_vocab(model), entry.prompt, true, true);
     if (tokens.empty()) {
-        error = "JSONL line " + std::to_string(entry.line) + ": prompt tokenized to an empty sequence";
+        error = "prompt file '" + entry.source + "' line " + std::to_string(entry.line) + ": prompt tokenized to an empty sequence";
         return false;
     }
     if (tokens.size() > llama_n_batch(context) || tokens.size() > llama_n_ctx(context)) {
-        error = "JSONL line " + std::to_string(entry.line) + ": prompt exceeds --batch-size or --ctx";
+        error = "prompt file '" + entry.source + "' line " + std::to_string(entry.line) + ": prompt exceeds --batch-size or --ctx";
         return false;
     }
     token_count = (int32_t) tokens.size();
     llama_memory_clear(llama_get_memory(context), true);
     if (llama_decode(context, llama_batch_get_one(tokens.data(), (int32_t) tokens.size())) != 0) {
-        error = "JSONL line " + std::to_string(entry.line) + ": model forward pass failed";
+        error = "prompt file '" + entry.source + "' line " + std::to_string(entry.line) + ": model forward pass failed";
         return false;
     }
     return true;

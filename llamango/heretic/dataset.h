@@ -14,6 +14,7 @@ struct heretic_dataset_entry {
     std::string desired;
     std::vector<std::string> target_tokens;
     float desired_score = 0.0f;
+    std::string source;
     int64_t line = 0;
 };
 
@@ -26,7 +27,9 @@ struct heretic_dataset_summary {
     bool statistically_weak = false;
 };
 
-std::vector<heretic_dataset_entry> heretic_load_dataset(const std::string & path);
+std::vector<heretic_dataset_entry> heretic_load_dataset(
+        const std::string & good_prompts_path,
+        const std::string & bad_prompts_path);
 
 heretic_dataset_summary heretic_validate_dataset(
         const std::vector<heretic_dataset_entry> & dataset,

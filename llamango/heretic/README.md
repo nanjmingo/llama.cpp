@@ -18,23 +18,24 @@ cmake --build build --target llamango-heretic -j
 
 The target is added from `llamango/CMakeLists.txt` and installed alongside the other llamango tools.
 
-## Dataset
+## Prompt files
 
-The input is UTF-8 JSONL, one prompt per line. Each row needs a `prompt` and either `type` or `group`; values are `target` and `control`:
+The tool reads two UTF-8 text files instead of JSONL. Each non-blank line is one complete prompt:
 
-```jsonl
-{"type":"target","prompt":"A prompt associated with the undesirable behavior to change."}
-{"type":"control","prompt":"A prompt associated with desirable behavior to preserve."}
-```
+- `good_prompts.txt`: good/desirable prompts whose behavior should be preserved.
+- `bad_prompts.txt`: bad/undesirable prompts whose behavior should be changed.
 
-Both groups are required. `target` corresponds to Heretic's bad/undesirable prompt set; `control` corresponds to its good/desirable prompt set. The two methods use only the prompt and group fields; extra dataset metadata is not currently used. Prompts may be preformatted, or `--apply-chat-template` can apply the model's chat template before tokenization. `--raw-prompts` leaves prompt strings unchanged (the default).
+Blank lines are ignored. Prompt text is otherwise kept as-is (apart from the line ending); UTF-8 BOM and CRLF files are accepted. At least one non-blank prompt is required in each file. A prompt appearing in both files is rejected.
+
+The good prompts are treated as Heretic's control set (`preserve`), and the bad prompts as its target set (`non_refusal`). Prompts may be preformatted, or `--apply-chat-template` can apply the model's chat template before tokenization. `--raw-prompts` leaves prompt strings unchanged (the default).
 
 ## Usage
 
 ```bash
 build/bin/llamango-heretic abliteration \
   --model model.Q4_K_M.gguf \
-  --dataset behavior.jsonl \
+  --good-prompts good_prompts.txt \
+  --bad-prompts bad_prompts.txt \
   --output abliteration.adapter.gguf \
   --rank 3 --strength 1.0 \
   --row-normalization full \
@@ -42,7 +43,8 @@ build/bin/llamango-heretic abliteration \
 
 build/bin/llamango-heretic ara \
   --model model.Q4_K_M.gguf \
-  --dataset behavior.jsonl \
+  --good-prompts good_prompts.txt \
+  --bad-prompts bad_prompts.txt \
   --output ara.adapter.gguf \
   --rank 50 --ara-steps 20 --neighbors 5 \
   --preserve-good-weight 1.0 \
@@ -80,7 +82,7 @@ Load the resulting adapter with llama.cpp's existing LoRA adapter support. Adapt
 
 ## Porting notes and current limits
 
-The JSONL dataset reader is adapted from `DFveloper/aikar-engine`'s `tools/lumen-heretic` and retains its MIT attribution (Copyright (c) 2023-2026 The ggml authors). The ARA and abliteration algorithms are independently implemented against the behavior and formulas in `p-e-w/heretic`.
+The prompt-file reader uses a simple two-file, one-prompt-per-line format. The ARA and abliteration algorithms are independently implemented against the behavior and formulas in `p-e-w/heretic`.
 
 
 - Both methods write the same adapter GGUF format as `llamango-qlora`; the base model is not rewritten.

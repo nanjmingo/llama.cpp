@@ -10,7 +10,8 @@
 
 struct heretic_options {
     std::string method;
-    std::string dataset;
+    std::string good_prompts;
+    std::string bad_prompts;
     std::string output;
     std::string model_path;
     int32_t rank = 3;

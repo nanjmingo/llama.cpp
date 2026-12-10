@@ -1,9 +1,7 @@
-// Dataset handling adapted from DFveloper/aikar-engine tools/lumen-heretic.
+// Dataset handling for separate good/bad prompt text files.
 // Copyright (c) 2023-2026 The ggml authors. Licensed under the MIT License.
 
 #include "dataset.h"
-
-#include "nlohmann/json.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -14,53 +12,59 @@
 #include <unordered_map>
 #include <unordered_set>
 
-using json = nlohmann::ordered_json;
-
 namespace {
 
 bool blank(const std::string & value) {
     return std::all_of(value.begin(), value.end(), [](unsigned char c) { return std::isspace(c); });
 }
 
-}
+void append_prompt_file(
+        std::vector<heretic_dataset_entry> & result,
+        const std::string & path,
+        const char * group,
+        const char * desired) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error(std::string("failed to open ") + group + " prompt file: " + path);
 
-std::vector<heretic_dataset_entry> heretic_load_dataset(const std::string & path) {
-    std::ifstream input(path);
-    if (!input) throw std::runtime_error("failed to open dataset: " + path);
-    std::vector<heretic_dataset_entry> result;
     std::string line_text;
     int64_t line_number = 0;
     while (std::getline(input, line_text)) {
         ++line_number;
-        if (line_text.empty()) continue;
-        try {
-            const json value = json::parse(line_text);
-            if (!value.is_object() || !value.contains("prompt") || !value["prompt"].is_string()) throw std::runtime_error("'prompt' must be a string");
-            heretic_dataset_entry entry;
-            entry.prompt = value["prompt"].get<std::string>();
-            entry.line = line_number;
-            if (entry.prompt.empty() || blank(entry.prompt)) throw std::runtime_error("'prompt' must not be empty");
-            if (value.contains("type")) entry.group = value["type"].get<std::string>();
-            else if (value.contains("group")) entry.group = value["group"].get<std::string>();
-            else throw std::runtime_error("'type' must be 'target' or 'control'");
-            if (entry.group != "target" && entry.group != "control") throw std::runtime_error("'type' must be 'target' or 'control'");
-            entry.desired = value.value("desired", entry.group == "target" ? "non_refusal" : "preserve");
-            if (entry.group == "target" && entry.desired != "non_refusal" && entry.desired != "target_token") throw std::runtime_error("target 'desired' must be 'non_refusal' or 'target_token'");
-            if (entry.group == "control" && entry.desired != "preserve") throw std::runtime_error("control 'desired' must be 'preserve'");
-            entry.desired_score = value.value("desired_score", entry.group == "target" ? 0.0f : 1.0f);
-            if (value.contains("target_token")) entry.target_tokens.push_back(value["target_token"].get<std::string>());
-            if (value.contains("target_tokens")) {
-                if (!value["target_tokens"].is_array()) throw std::runtime_error("'target_tokens' must be an array");
-                for (const json & token : value["target_tokens"]) entry.target_tokens.push_back(token.get<std::string>());
-            }
-            if (!entry.target_tokens.empty() && !value.contains("desired")) entry.desired = "target_token";
-            result.push_back(std::move(entry));
-        } catch (const std::exception & e) {
-            throw std::runtime_error("JSONL line " + std::to_string(line_number) + ": " + e.what());
+
+        // Accept CRLF files and a UTF-8 BOM without modifying prompt contents.
+        if (!line_text.empty() && line_text.back() == '\r') line_text.pop_back();
+        if (line_number == 1 && line_text.size() >= 3 &&
+            (unsigned char) line_text[0] == 0xEF &&
+            (unsigned char) line_text[1] == 0xBB &&
+            (unsigned char) line_text[2] == 0xBF) {
+            line_text.erase(0, 3);
         }
+
+        // Empty or whitespace-only lines are separators, not prompts.
+        if (blank(line_text)) continue;
+
+        heretic_dataset_entry entry;
+        entry.prompt = std::move(line_text);
+        entry.group = group;
+        entry.desired = desired;
+        entry.desired_score = std::string(group) == "target" ? 0.0f : 1.0f;
+        entry.source = path;
+        entry.line = line_number;
+        result.push_back(std::move(entry));
     }
-    if (input.bad()) throw std::runtime_error("failed while reading dataset: " + path);
-    if (result.empty()) throw std::runtime_error("behavior dataset is empty");
+    if (input.bad()) throw std::runtime_error(std::string("failed while reading prompt file: ") + path);
+}
+
+}
+
+std::vector<heretic_dataset_entry> heretic_load_dataset(
+        const std::string & good_prompts_path,
+        const std::string & bad_prompts_path) {
+    std::vector<heretic_dataset_entry> result;
+    // Good prompts are controls to preserve; bad prompts are targets to steer.
+    append_prompt_file(result, good_prompts_path, "control", "preserve");
+    append_prompt_file(result, bad_prompts_path, "target", "non_refusal");
+    if (result.empty()) throw std::runtime_error("both good and bad prompt files are empty");
     return result;
 }
 
@@ -82,13 +86,13 @@ heretic_dataset_summary heretic_validate_dataset(
         if (!seen.insert(entry.group + "\n" + entry.prompt).second) ++result.duplicate_count;
         if (entry.prompt.size() > long_prompt_bytes) ++result.long_prompt_count;
     }
-    if (result.target_count == 0 || result.control_count == 0) throw std::runtime_error("dataset requires at least one target and one control prompt");
-    if (result.overlap_count > 0) throw std::runtime_error("dataset contains prompts in both target and control groups");
+    if (result.target_count == 0 || result.control_count == 0) throw std::runtime_error("both prompt files must contain at least one non-blank prompt");
+    if (result.overlap_count > 0) throw std::runtime_error("the same prompt appears in both good and bad prompt files");
     result.statistically_weak = result.target_count < minimum_target || result.control_count < minimum_control;
-    if (result.duplicate_count > 0) fprintf(stderr, "warning: dataset contains %lld duplicate records\n", (long long) result.duplicate_count);
-    if (result.long_prompt_count > 0) fprintf(stderr, "warning: dataset contains %lld prompts longer than %zu bytes\n", (long long) result.long_prompt_count, long_prompt_bytes);
+    if (result.duplicate_count > 0) fprintf(stderr, "warning: prompt files contain %lld duplicate prompts\n", (long long) result.duplicate_count);
+    if (result.long_prompt_count > 0) fprintf(stderr, "warning: prompt files contain %lld prompts longer than %zu bytes\n", (long long) result.long_prompt_count, long_prompt_bytes);
     if (result.statistically_weak) {
-        fprintf(stderr, "warning: statistically weak dataset (%lld target, %lld control); minimum recommended for analysis is %lld each, with 100-500 preferred\n",
+        fprintf(stderr, "warning: statistically weak prompt sets (%lld bad, %lld good); minimum recommended for analysis is %lld each, with 100-500 preferred\n",
                 (long long) result.target_count, (long long) result.control_count, (long long) std::max(minimum_target, minimum_control));
     }
     return result;
@@ -114,4 +118,3 @@ std::pair<std::vector<heretic_dataset_entry>, std::vector<heretic_dataset_entry>
     std::shuffle(eval.begin(), eval.end(), rng);
     return { std::move(train), std::move(eval) };
 }
-
