@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "cub-compat.cuh"
+
 template <bool use_shared>
 static __global__ void cross_entropy_loss_f32(
         const float * __restrict__ logits, const float * __restrict__ labels, float * __restrict__ dst, const int nclasses, const int k) {
@@ -180,6 +182,41 @@ void ggml_cuda_cross_entropy_loss_back(ggml_backend_cuda_context & ctx, ggml_ten
 }
 
 
+struct ggml_cuda_cross_entropy_sparse_softmax_pair {
+    float max_value;
+    float sum_exp;
+};
+
+struct ggml_cuda_cross_entropy_sparse_softmax_pair_reduce {
+    __device__ __forceinline__ ggml_cuda_cross_entropy_sparse_softmax_pair operator()(
+            const ggml_cuda_cross_entropy_sparse_softmax_pair & a,
+            const ggml_cuda_cross_entropy_sparse_softmax_pair & b) const {
+        if (a.sum_exp == 0.0f) return b;
+        if (b.sum_exp == 0.0f) return a;
+        const float max_value = fmaxf(a.max_value, b.max_value);
+        return {
+            max_value,
+            a.sum_exp * expf(a.max_value - max_value) +
+                b.sum_exp * expf(b.max_value - max_value),
+        };
+    }
+};
+
+#ifdef GGML_CUDA_USE_CUB
+using ggml_cuda_cross_entropy_sparse_block_reduce = cub::BlockReduce<
+    ggml_cuda_cross_entropy_sparse_softmax_pair,
+    CUDA_CROSS_ENTROPY_LOSS_BLOCK_SIZE,
+    cub::BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY>;
+#endif // GGML_CUDA_USE_CUB
+
+static constexpr size_t cross_entropy_loss_sparse_reduce_shared_bytes() {
+#ifdef GGML_CUDA_USE_CUB
+    return sizeof(ggml_cuda_cross_entropy_sparse_block_reduce::TempStorage);
+#else
+    return CUDA_CROSS_ENTROPY_LOSS_BLOCK_SIZE * sizeof(ggml_cuda_cross_entropy_sparse_softmax_pair);
+#endif // GGML_CUDA_USE_CUB
+}
+
 static __global__ void cross_entropy_loss_sparse_f32(
         const float * __restrict__ logits,
         const int32_t * __restrict__ labels,
@@ -202,22 +239,61 @@ static __global__ void cross_entropy_loss_sparse_f32(
 
     logits += int64_t(row)*nclasses;
 
-    float max_logit = -INFINITY;
-    for (int i = threadIdx.x; i < nclasses; i += WARP_SIZE) {
-        max_logit = fmaxf(max_logit, logits[i]);
-    }
-    max_logit = warp_reduce_max(max_logit);
+    __shared__ float target_logit;
+#ifdef GGML_CUDA_USE_CUB
+    __shared__ ggml_cuda_cross_entropy_sparse_block_reduce::TempStorage reduce_storage;
+#else
+    __shared__ ggml_cuda_cross_entropy_sparse_softmax_pair reduce_storage[CUDA_CROSS_ENTROPY_LOSS_BLOCK_SIZE];
+#endif // GGML_CUDA_USE_CUB
 
-    float sum_exp = 0.0f;
-    for (int i = threadIdx.x; i < nclasses; i += WARP_SIZE) {
-        sum_exp += expf(logits[i] - max_logit);
+    // Each thread streams its logits into an online (max, sum-exp) accumulator.
+    // This keeps the forward pass to one coalesced read of the logits row.
+    ggml_cuda_cross_entropy_sparse_softmax_pair local = { -INFINITY, 0.0f };
+    for (int i = threadIdx.x; i < nclasses; i += blockDim.x) {
+        const float value = logits[i];
+        if (i == label) {
+            target_logit = value;
+        }
+        if (value == -INFINITY) {
+            continue;
+        }
+        if (local.sum_exp == 0.0f) {
+            local.max_value = value;
+            local.sum_exp = 1.0f;
+        } else {
+            const float new_max = fmaxf(local.max_value, value);
+            local.sum_exp = local.sum_exp * expf(local.max_value - new_max) +
+                expf(value - new_max);
+            local.max_value = new_max;
+        }
     }
-    sum_exp = warp_reduce_sum(sum_exp);
+    __syncthreads();
 
-    const float loss = -weight * (logits[label] - max_logit - logf(sum_exp)) / (float) nrows;
-    if (threadIdx.x == 0) dst[row] = loss;
+#ifdef GGML_CUDA_USE_CUB
+    const ggml_cuda_cross_entropy_sparse_softmax_pair tile =
+        ggml_cuda_cross_entropy_sparse_block_reduce(reduce_storage).Reduce(
+            local, ggml_cuda_cross_entropy_sparse_softmax_pair_reduce{});
+#else
+    reduce_storage[threadIdx.x] = local;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            reduce_storage[threadIdx.x] = ggml_cuda_cross_entropy_sparse_softmax_pair_reduce{}(
+                reduce_storage[threadIdx.x], reduce_storage[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    const ggml_cuda_cross_entropy_sparse_softmax_pair tile = reduce_storage[0];
+#endif // GGML_CUDA_USE_CUB
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        const float log_sum_exp = tile.max_value + logf(tile.sum_exp);
+        dst[row] = -weight * (target_logit - log_sum_exp) / (float) nrows;
+    }
 }
 
+template <bool use_shared>
 static __global__ void cross_entropy_loss_sparse_back_f32(
         const float * __restrict__ grad,
         const float * __restrict__ logits,
@@ -226,6 +302,8 @@ static __global__ void cross_entropy_loss_sparse_back_f32(
         float * __restrict__ dst,
         const int nclasses,
         const int nrows) {
+    extern __shared__ float tmp[];
+
     const int row = blockIdx.x;
     const int label = labels[row];
     const float weight = weights[row];
@@ -234,33 +312,76 @@ static __global__ void cross_entropy_loss_sparse_back_f32(
     dst    += int64_t(row)*nclasses;
 
     if (label < -1 || label >= nclasses || !isfinite(weight) || weight < 0.0f) {
-        for (int i = threadIdx.x; i < nclasses; i += WARP_SIZE) {
+        for (int i = threadIdx.x; i < nclasses; i += blockDim.x) {
             dst[i] = NAN;
         }
         return;
     }
     if (label == -1 || weight == 0.0f) {
-        for (int i = threadIdx.x; i < nclasses; i += WARP_SIZE) {
+        for (int i = threadIdx.x; i < nclasses; i += blockDim.x) {
             dst[i] = 0.0f;
         }
         return;
     }
 
-    float max_logit = -INFINITY;
-    for (int i = threadIdx.x; i < nclasses; i += WARP_SIZE) {
-        max_logit = fmaxf(max_logit, logits[i]);
-    }
-    max_logit = warp_reduce_max(max_logit);
+#ifdef GGML_CUDA_USE_CUB
+    __shared__ ggml_cuda_cross_entropy_sparse_block_reduce::TempStorage reduce_storage;
+#else
+    __shared__ ggml_cuda_cross_entropy_sparse_softmax_pair reduce_storage[CUDA_CROSS_ENTROPY_LOSS_BLOCK_SIZE];
+#endif // GGML_CUDA_USE_CUB
 
-    float sum_exp = 0.0f;
-    for (int i = threadIdx.x; i < nclasses; i += WARP_SIZE) {
-        sum_exp += expf(logits[i] - max_logit);
+    // First pass: compute log-sum-exp while optionally caching logits in shared memory.
+    ggml_cuda_cross_entropy_sparse_softmax_pair local = { -INFINITY, 0.0f };
+    for (int i = threadIdx.x; i < nclasses; i += blockDim.x) {
+        const float value = logits[i];
+        if constexpr (use_shared) {
+            tmp[i] = value;
+        }
+        if (value == -INFINITY) {
+            continue;
+        }
+        if (local.sum_exp == 0.0f) {
+            local.max_value = value;
+            local.sum_exp = 1.0f;
+        } else {
+            const float new_max = fmaxf(local.max_value, value);
+            local.sum_exp = local.sum_exp * expf(local.max_value - new_max) +
+                expf(value - new_max);
+            local.max_value = new_max;
+        }
     }
-    sum_exp = warp_reduce_sum(sum_exp);
+    __syncthreads();
 
+#ifdef GGML_CUDA_USE_CUB
+    const ggml_cuda_cross_entropy_sparse_softmax_pair tile =
+        ggml_cuda_cross_entropy_sparse_block_reduce(reduce_storage).Reduce(
+            local, ggml_cuda_cross_entropy_sparse_softmax_pair_reduce{});
+#else
+    reduce_storage[threadIdx.x] = local;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            reduce_storage[threadIdx.x] = ggml_cuda_cross_entropy_sparse_softmax_pair_reduce{}(
+                reduce_storage[threadIdx.x], reduce_storage[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    const ggml_cuda_cross_entropy_sparse_softmax_pair tile = reduce_storage[0];
+#endif // GGML_CUDA_USE_CUB
+    __syncthreads();
+
+    const float log_sum_exp = tile.max_value + logf(tile.sum_exp);
     const float scale = *grad * weight / (float) nrows;
-    for (int i = threadIdx.x; i < nclasses; i += WARP_SIZE) {
-        const float probability = expf(logits[i] - max_logit) / sum_exp;
+
+    // Second pass for large rows; when cached, reuse the shared-memory copy instead.
+    for (int i = threadIdx.x; i < nclasses; i += blockDim.x) {
+        float value;
+        if constexpr (use_shared) {
+            value = tmp[i];
+        } else {
+            value = logits[i];
+        }
+        const float probability = expf(value - log_sum_exp);
         dst[i] = (probability - (i == label ? 1.0f : 0.0f)) * scale;
     }
 }
@@ -289,7 +410,7 @@ void ggml_cuda_cross_entropy_loss_sparse(ggml_backend_cuda_context & ctx, ggml_t
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t stream = ctx.stream();
-    const dim3 blocks_dim(WARP_SIZE, 1, 1);
+    const dim3 blocks_dim(CUDA_CROSS_ENTROPY_LOSS_BLOCK_SIZE, 1, 1);
     const dim3 blocks_num(nrows, 1, 1);
     ggml_cuda_pool_alloc<float> row_losses(pool, blocks_num.x);
 
@@ -326,9 +447,21 @@ void ggml_cuda_cross_entropy_loss_sparse_back(ggml_backend_cuda_context & ctx, g
     float * dst_d = (float *) dst->data;
 
     cudaStream_t stream = ctx.stream();
-    const dim3 blocks_dim(WARP_SIZE, 1, 1);
+    const dim3 blocks_dim(CUDA_CROSS_ENTROPY_LOSS_BLOCK_SIZE, 1, 1);
     const dim3 blocks_num(nrows, 1, 1);
-    cross_entropy_loss_sparse_back_f32<<<blocks_num, blocks_dim, 0, stream>>>(
-        grad_d, logits_d, labels_d, weights_d, dst_d, nclasses, nrows);
+    const size_t nbytes_shared = (size_t) nclasses * sizeof(float);
+    const size_t reduce_shared = cross_entropy_loss_sparse_reduce_shared_bytes();
+    const int id = ggml_cuda_get_device();
+    const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+
+    if (reduce_shared <= smpbo && nbytes_shared <= smpbo - reduce_shared) {
+        const size_t max_dynamic_shared = smpbo - reduce_shared;
+        CUDA_SET_SHARED_MEMORY_LIMIT((cross_entropy_loss_sparse_back_f32<true>), max_dynamic_shared);
+        cross_entropy_loss_sparse_back_f32<true><<<blocks_num, blocks_dim, nbytes_shared, stream>>>(
+            grad_d, logits_d, labels_d, weights_d, dst_d, nclasses, nrows);
+    } else {
+        cross_entropy_loss_sparse_back_f32<false><<<blocks_num, blocks_dim, 0, stream>>>(
+            grad_d, logits_d, labels_d, weights_d, dst_d, nclasses, nrows);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
