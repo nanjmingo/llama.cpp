@@ -15,3 +15,8 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_get_rows_back_batch(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+void get_rows_cuda_f16_scaled_f32(
+        const float * src0_d, const int32_t * src1_d, half * dst_d,
+        int64_t ne00, int64_t ne01, size_t nb01, size_t nb02,
+        int64_t ne10, const float * scale, cudaStream_t stream);

@@ -2242,20 +2242,17 @@ static void ggml_cuda_mul_mat_cublas(
         alpha_override == nullptr;
     ggml_cuda_pool_alloc<unsigned int> src1_absmax(ctx.pool());
     ggml_cuda_pool_alloc<float> src1_scales(ctx.pool());
-    ggml_cuda_pool_alloc<float> src1_beta(ctx.pool());
     const float * src1_scale = nullptr;
     const void * run_alpha = alpha_override;
     const void * run_beta = beta_override;
     cublasPointerMode_t old_pointer_mode = CUBLAS_POINTER_MODE_HOST;
     if (use_dynamic_f16_scale) {
         src1_absmax.alloc(1);
-        src1_scales.alloc(2);
-        src1_beta.alloc(1);
-        ggml_cuda_f16_scale_init(src1, src1_absmax.ptr, src1_scales.ptr, ctx.stream());
-        CUDA_CHECK(cudaMemsetAsync(src1_beta.ptr, 0, sizeof(float), ctx.stream()));
+        src1_scales.alloc(4);
+        ggml_cuda_f16_scale_init(src1, src1_absmax.ptr, src1_scales.ptr, ctx.stream(), false, true);
         src1_scale = src1_scales.ptr;
         run_alpha = src1_scales.ptr + 1;
-        run_beta = src1_beta.ptr;
+        run_beta = src1_scales.ptr + 3;
         CUBLAS_CHECK(cublasGetPointerMode(ctx.cublas_handle(), &old_pointer_mode));
         CUBLAS_CHECK(cublasSetPointerMode(ctx.cublas_handle(), CUBLAS_POINTER_MODE_DEVICE));
     }
@@ -2266,7 +2263,8 @@ static void ggml_cuda_mul_mat_cublas(
         }
     };
 
-    auto run = [&](const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * c) {
+    auto run = [&](const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * c, bool src1_preconverted = false) {
+        const float * scale = src1_preconverted ? nullptr : src1_scale;
         switch (compute_type) {
             case GGML_TYPE_F32:
                 ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, a, b, c, run_alpha, run_beta);
@@ -2275,7 +2273,7 @@ static void ggml_cuda_mul_mat_cublas(
                 ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, a, b, c, run_alpha, run_beta);
                 break;
             case GGML_TYPE_F16:
-                ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, a, b, c, run_alpha, run_beta, src1_scale);
+                ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, a, b, c, run_alpha, run_beta, scale);
                 break;
             default:
                 GGML_ABORT("fatal error");
@@ -2293,18 +2291,143 @@ static void ggml_cuda_mul_mat_cublas(
         ggml_tensor src0_chunk = *src0;
         ggml_tensor src1_chunk = *src1;
         ggml_tensor dst_chunk = *dst;
+        ggml_tensor src0_compute_chunk = {};
+        ggml_tensor src1_compute_chunk = {};
 
-        for (int64_t i01 = 0; i01 < src0->ne[1]; i01 += rows_per_chunk) {
-            src0_chunk.ne[1] = std::min(rows_per_chunk, src0->ne[1] - i01);
-            src0_chunk.data = (char *) src0->data + i01 * src0->nb[1];
-            dst_chunk.ne[0] = src0_chunk.ne[1];
+        const int64_t n_row_chunks = (src0->ne[1] + rows_per_chunk - 1) / rows_per_chunk;
+        const int64_t n_col_chunks = (src1->ne[1] + cols_per_chunk - 1) / cols_per_chunk;
+        const bool need_src0_convert = src0->type != compute_type;
+        const bool need_src1_convert = src1->type != compute_type || src1_scale != nullptr;
+        const size_t compute_type_size = ggml_type_size(compute_type);
+        const size_t src0_chunk_bytes = (size_t) src0->ne[0] * rows_per_chunk * src0->ne[2] * src0->ne[3] * compute_type_size;
+        const size_t src1_chunk_bytes = (size_t) src1->ne[0] * cols_per_chunk * src1->ne[2] * src1->ne[3] * compute_type_size;
+        const long double src0_cache_savings = need_src0_convert && n_col_chunks > 1
+            ? (long double) n_row_chunks * (n_col_chunks - 1) * src0_chunk_bytes : 0.0L;
+        const long double src1_cache_savings = need_src1_convert && n_row_chunks > 1
+            ? (long double) n_col_chunks * (n_row_chunks - 1) * src1_chunk_bytes : 0.0L;
+        // Cache one converted tile across the inner loop to avoid repeated conversion
+        // without doubling the temporary staging footprint.
+        const bool cache_src0 = src0_cache_savings >= src1_cache_savings && src0_cache_savings > 0.0L;
+        const bool cache_src1 = !cache_src0 && src1_cache_savings > 0.0L;
 
+        ggml_cuda_pool_alloc<char> converted_chunk(ctx.pool());
+        if (cache_src0) {
+            converted_chunk.alloc(src0_chunk_bytes);
+        } else if (cache_src1) {
+            converted_chunk.alloc(src1_chunk_bytes);
+        }
+
+        auto prepare_compute_chunk = [&](const ggml_tensor * input, ggml_tensor * converted, char * buffer, bool apply_src1_scale) -> const ggml_tensor * {
+            if (!apply_src1_scale && input->type == compute_type) {
+                return input;
+            }
+
+            *converted = *input;
+            converted->type = compute_type;
+            converted->data = buffer;
+            converted->nb[0] = compute_type_size;
+            converted->nb[1] = converted->ne[0] * converted->nb[0];
+            converted->nb[2] = converted->ne[1] * converted->nb[1];
+            converted->nb[3] = converted->ne[2] * converted->nb[2];
+
+            if (apply_src1_scale) {
+                GGML_ASSERT(compute_type == GGML_TYPE_F16 && src1_scale != nullptr);
+                ggml_cuda_f16_scale_convert(input, (half *) buffer, src1_scale, main_stream);
+                return converted;
+            }
+
+            const size_t input_type_size = ggml_type_size(input->type);
+            const int64_t s01 = input->nb[1] / input_type_size;
+            const int64_t s02 = input->nb[2] / input_type_size;
+            const int64_t s03 = input->nb[3] / input_type_size;
+            const bool contiguous = ggml_is_contiguously_allocated(input);
+
+            switch (compute_type) {
+                case GGML_TYPE_F32: {
+                    using traits = batched_mul_mat_traits<GGML_TYPE_F32>;
+                    if (contiguous) {
+                        const auto convert_func = traits::convert(input->type);
+                        GGML_ASSERT(convert_func != nullptr);
+                        convert_func(input->data, buffer, ggml_nelements(input), main_stream);
+                    } else {
+                        const auto convert_func = traits::convert_nc(input->type);
+                        GGML_ASSERT(convert_func != nullptr);
+                        convert_func(input->data, buffer, input->ne[0], input->ne[1], input->ne[2], input->ne[3], s01, s02, s03, main_stream);
+                    }
+                } break;
+                case GGML_TYPE_BF16: {
+                    using traits = batched_mul_mat_traits<GGML_TYPE_BF16>;
+                    if (contiguous) {
+                        const auto convert_func = traits::convert(input->type);
+                        GGML_ASSERT(convert_func != nullptr);
+                        convert_func(input->data, buffer, ggml_nelements(input), main_stream);
+                    } else {
+                        const auto convert_func = traits::convert_nc(input->type);
+                        GGML_ASSERT(convert_func != nullptr);
+                        convert_func(input->data, buffer, input->ne[0], input->ne[1], input->ne[2], input->ne[3], s01, s02, s03, main_stream);
+                    }
+                } break;
+                case GGML_TYPE_F16: {
+                    using traits = batched_mul_mat_traits<GGML_TYPE_F16>;
+                    if (contiguous) {
+                        const auto convert_func = traits::convert(input->type);
+                        GGML_ASSERT(convert_func != nullptr);
+                        convert_func(input->data, buffer, ggml_nelements(input), main_stream);
+                    } else {
+                        const auto convert_func = traits::convert_nc(input->type);
+                        GGML_ASSERT(convert_func != nullptr);
+                        convert_func(input->data, buffer, input->ne[0], input->ne[1], input->ne[2], input->ne[3], s01, s02, s03, main_stream);
+                    }
+                } break;
+                default:
+                    GGML_ABORT("fatal error");
+            }
+            return converted;
+        };
+
+        if (cache_src0) {
+            for (int64_t i01 = 0; i01 < src0->ne[1]; i01 += rows_per_chunk) {
+                src0_chunk.ne[1] = std::min(rows_per_chunk, src0->ne[1] - i01);
+                src0_chunk.data = (char *) src0->data + i01 * src0->nb[1];
+                const ggml_tensor * src0_run = prepare_compute_chunk(&src0_chunk, &src0_compute_chunk, converted_chunk.ptr, false);
+                dst_chunk.ne[0] = src0_chunk.ne[1];
+
+                for (int64_t i11 = 0; i11 < src1->ne[1]; i11 += cols_per_chunk) {
+                    src1_chunk.ne[1] = std::min(cols_per_chunk, src1->ne[1] - i11);
+                    src1_chunk.data = (char *) src1->data + i11 * src1->nb[1];
+                    dst_chunk.ne[1] = src1_chunk.ne[1];
+                    dst_chunk.data = (char *) dst->data + i01 * dst->nb[0] + i11 * dst->nb[1];
+                    run(src0_run, &src1_chunk, &dst_chunk);
+                }
+            }
+        } else if (cache_src1) {
             for (int64_t i11 = 0; i11 < src1->ne[1]; i11 += cols_per_chunk) {
                 src1_chunk.ne[1] = std::min(cols_per_chunk, src1->ne[1] - i11);
                 src1_chunk.data = (char *) src1->data + i11 * src1->nb[1];
-                dst_chunk.ne[1] = src1_chunk.ne[1];
-                dst_chunk.data = (char *) dst->data + i01 * dst->nb[0] + i11 * dst->nb[1];
-                run(&src0_chunk, &src1_chunk, &dst_chunk);
+                const ggml_tensor * src1_run = prepare_compute_chunk(&src1_chunk, &src1_compute_chunk, converted_chunk.ptr, src1_scale != nullptr);
+
+                for (int64_t i01 = 0; i01 < src0->ne[1]; i01 += rows_per_chunk) {
+                    src0_chunk.ne[1] = std::min(rows_per_chunk, src0->ne[1] - i01);
+                    src0_chunk.data = (char *) src0->data + i01 * src0->nb[1];
+                    dst_chunk.ne[0] = src0_chunk.ne[1];
+                    dst_chunk.ne[1] = src1_chunk.ne[1];
+                    dst_chunk.data = (char *) dst->data + i01 * dst->nb[0] + i11 * dst->nb[1];
+                    run(&src0_chunk, src1_run, &dst_chunk, true);
+                }
+            }
+        } else {
+            for (int64_t i01 = 0; i01 < src0->ne[1]; i01 += rows_per_chunk) {
+                src0_chunk.ne[1] = std::min(rows_per_chunk, src0->ne[1] - i01);
+                src0_chunk.data = (char *) src0->data + i01 * src0->nb[1];
+                dst_chunk.ne[0] = src0_chunk.ne[1];
+
+                for (int64_t i11 = 0; i11 < src1->ne[1]; i11 += cols_per_chunk) {
+                    src1_chunk.ne[1] = std::min(cols_per_chunk, src1->ne[1] - i11);
+                    src1_chunk.data = (char *) src1->data + i11 * src1->nb[1];
+                    dst_chunk.ne[1] = src1_chunk.ne[1];
+                    dst_chunk.data = (char *) dst->data + i01 * dst->nb[0] + i11 * dst->nb[1];
+                    run(&src0_chunk, &src1_chunk, &dst_chunk);
+                }
             }
         }
         restore_pointer_mode();
@@ -2562,10 +2685,14 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(nb2  % nb1  == 0);
 
     const bool use_cublas_src1_precision = ggml_cuda_mul_mat_use_cublas_for_src1_precision(src0, dst);
-    const ggml_type type_src1_sorted = use_cublas_src1_precision ||
-        ((src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) || ggml_is_quantized(src0->type) ||
-         ggml_needs_scale(src0->type))
-        ? GGML_TYPE_F32 : src0->type;
+    const ggml_prec src1_precision = ggml_prec_get_src(dst, 1);
+    const bool use_bf16_src1 = use_cublas_src1_precision && src1_precision == GGML_PREC_BF16 &&
+        fast_bf16_hardware_available(cc);
+    const ggml_type type_src1_sorted = use_bf16_src1 ? GGML_TYPE_BF16 :
+        (use_cublas_src1_precision ||
+         ((src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) || ggml_is_quantized(src0->type) ||
+          ggml_needs_scale(src0->type))
+            ? GGML_TYPE_F32 : src0->type);
     const ggml_type type_dst_sorted  = GGML_TYPE_F32;
     const size_t ts_src1_sorted = ggml_type_size(type_src1_sorted);
     const size_t ts_dst_sorted  = ggml_type_size(type_dst_sorted);
@@ -2573,7 +2700,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int64_t n_expert_used = ids->ne[0];
     const int64_t ne_get_rows = ne12 * n_expert_used;
     GGML_ASSERT(dst->ne[1] == n_expert_used && dst->ne[2] == ne12);
-    const bool scale_src1_f16 = ne_get_rows > 0 && ggml_prec_get_src(dst, 1) == GGML_PREC_F16 &&
+    const bool scale_src1_f16 = ne_get_rows > 0 && src1_precision == GGML_PREC_F16 &&
         fast_fp16_hardware_available(cc);
 
     std::vector<int32_t> ids_to_sorted_host;
@@ -2617,6 +2744,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
     }
     const int64_t n_active_rows = ids_to_sorted_host.size();
+    const bool scale_src1_f16_fused = scale_src1_f16 && src1->type == GGML_TYPE_F32 &&
+        src1->nb[0] == sizeof(float) && n_active_rows > 0;
     GGML_ASSERT(ids_to_output_host.size() == size_t(n_active_rows));
     GGML_ASSERT(n_active_rows + ids_to_skip_output_host.size() == size_t(ne_get_rows));
     ids_to_sorted_host.resize(ne_get_rows, 0);
@@ -2633,26 +2762,32 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int32_t * ids_to_skip_output = ids_to_output + n_active_rows;
 
     constexpr size_t max_staging_bytes = 64ull * 1024 * 1024;
-    const size_t bytes_per_row = (size_t) ne10 * ts_src1_sorted +
-        (size_t) ne0 * ts_dst_sorted + (scale_src1_f16 ? (size_t) ne10 * sizeof(half) : 0);
+    const size_t src1_tile_bytes_per_row = scale_src1_f16_fused ? 0 : (size_t) ne10 * ts_src1_sorted;
+    const size_t bytes_per_row = src1_tile_bytes_per_row + (size_t) ne0 * ts_dst_sorted +
+        (scale_src1_f16 ? (size_t) ne10 * sizeof(half) : 0);
     const int64_t rows_per_tile = std::max<int64_t>(1,
         std::min<int64_t>(ne_get_rows, max_staging_bytes / std::max<size_t>(bytes_per_row, 1)));
     const int64_t tile_rows = std::min<int64_t>(ne_get_rows, rows_per_tile);
 
-    ggml_cuda_pool_alloc<char> src1_tile(ctx.pool(), tile_rows * ne10 * ts_src1_sorted);
+    ggml_cuda_pool_alloc<char> src1_tile(ctx.pool());
+    if (!scale_src1_f16_fused) {
+        src1_tile.alloc(tile_rows * ne10 * ts_src1_sorted);
+    }
     ggml_cuda_pool_alloc<char> dst_tile(ctx.pool(), tile_rows * ne0 * ts_dst_sorted);
     // Keep declarations in allocation order: the VMM pool frees allocations in reverse order.
     ggml_cuda_pool_alloc<half> src1_f16_tile(ctx.pool());
     ggml_cuda_pool_alloc<unsigned int> src1_absmax(ctx.pool());
     ggml_cuda_pool_alloc<float> src1_scales(ctx.pool());
-    ggml_cuda_pool_alloc<float> src1_beta(ctx.pool());
     if (scale_src1_f16) {
         GGML_ASSERT(type_src1_sorted == GGML_TYPE_F32 && type_dst_sorted == GGML_TYPE_F32);
         src1_f16_tile.alloc(tile_rows * ne10);
         src1_absmax.alloc(1);
-        src1_scales.alloc(2);
-        src1_beta.alloc(1);
-        CUDA_CHECK(cudaMemsetAsync(src1_beta.ptr, 0, sizeof(float), stream));
+        src1_scales.alloc(4);
+        if (scale_src1_f16_fused) {
+            GGML_ASSERT(nb10 == sizeof(float));
+            // One scale for the complete src1 tensor is reused by every gathered tile.
+            ggml_cuda_f16_scale_init(src1, src1_absmax.ptr, src1_scales.ptr, stream, false, true);
+        }
     }
 
     const ggml_type type_src1_gemm = scale_src1_f16 ? GGML_TYPE_F16 : type_src1_sorted;
@@ -2688,11 +2823,16 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             const int32_t * tile_ids = ids_to_sorted + expert_offset + row_offset;
             const int32_t * tile_output_rows = ids_to_output + expert_offset + row_offset;
 
-            get_rows_cuda(src1->data, src1->type, tile_ids, src1_tile.ptr, type_src1_sorted,
-                ne10, nb11, nb12, nb13,
-                rows, 1, 1, sizeof(int32_t), rows * sizeof(int32_t), rows * sizeof(int32_t),
-                ne10 * ts_src1_sorted, rows * ne10 * ts_src1_sorted, rows * ne10 * ts_src1_sorted, stream);
-            CUDA_CHECK(cudaGetLastError());
+            if (scale_src1_f16_fused) {
+                get_rows_cuda_f16_scaled_f32((const float *) src1->data, tile_ids, src1_f16_tile.ptr,
+                    ne10, ne11, nb11, nb12, rows, src1_scales.ptr, stream);
+            } else {
+                get_rows_cuda(src1->data, src1->type, tile_ids, src1_tile.ptr, type_src1_sorted,
+                    ne10, nb11, nb12, nb13,
+                    rows, 1, 1, sizeof(int32_t), rows * sizeof(int32_t), rows * sizeof(int32_t),
+                    ne10 * ts_src1_sorted, rows * ne10 * ts_src1_sorted, rows * ne10 * ts_src1_sorted, stream);
+                CUDA_CHECK(cudaGetLastError());
+            }
 
             ggml_tensor src1_slice = {};
             src1_slice.buffer = src1->buffer;
@@ -2736,24 +2876,26 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             dst_slice.buffer = dst->buffer;
 
             if (scale_src1_f16) {
-                ggml_tensor src1_tile_view = {};
-                src1_tile_view.type = GGML_TYPE_F32;
-                src1_tile_view.ne[0] = ne10;
-                src1_tile_view.ne[1] = rows;
-                src1_tile_view.ne[2] = 1;
-                src1_tile_view.ne[3] = 1;
-                src1_tile_view.nb[0] = sizeof(float);
-                src1_tile_view.nb[1] = ne10 * sizeof(float);
-                src1_tile_view.nb[2] = rows * ne10 * sizeof(float);
-                src1_tile_view.nb[3] = src1_tile_view.nb[2];
-                src1_tile_view.data = src1_tile.ptr;
-                ggml_cuda_f16_scale_init(&src1_tile_view, src1_absmax.ptr, src1_scales.ptr, stream);
-                ggml_cuda_f16_scale_convert(&src1_tile_view, src1_f16_tile.ptr,
-                    src1_scales.ptr, stream);
+                if (!scale_src1_f16_fused) {
+                    ggml_tensor src1_tile_view = {};
+                    src1_tile_view.type = GGML_TYPE_F32;
+                    src1_tile_view.ne[0] = ne10;
+                    src1_tile_view.ne[1] = rows;
+                    src1_tile_view.ne[2] = 1;
+                    src1_tile_view.ne[3] = 1;
+                    src1_tile_view.nb[0] = sizeof(float);
+                    src1_tile_view.nb[1] = ne10 * sizeof(float);
+                    src1_tile_view.nb[2] = rows * ne10 * sizeof(float);
+                    src1_tile_view.nb[3] = src1_tile_view.nb[2];
+                    src1_tile_view.data = src1_tile.ptr;
+                    ggml_cuda_f16_scale_init(&src1_tile_view, src1_absmax.ptr, src1_scales.ptr, stream, false, true);
+                    ggml_cuda_f16_scale_convert(&src1_tile_view, src1_f16_tile.ptr,
+                        src1_scales.ptr, stream);
+                }
 
                 // B was scaled during F32->F16 conversion; undo that scale through GEMM alpha.
                 ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice,
-                    src1_scales.ptr + 1, src1_beta.ptr);
+                    src1_scales.ptr + 1, src1_scales.ptr + 3);
             } else {
                 ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
             }

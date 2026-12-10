@@ -558,3 +558,39 @@ void ggml_cuda_op_get_rows_back_batch(ggml_backend_cuda_context & ctx, ggml_tens
     k_get_rows_back_float_batch<<<block_nums, block_dims, 0, stream>>>(src0_d, src1_d, dst_d,
         ne00, ne10, ne1, nbatch, nb10/sizeof(int32_t), nb11/sizeof(int32_t));
 }
+
+static __global__ void k_get_rows_f32_f16_scaled(
+        const float * __restrict__ src0, const int32_t * __restrict__ src1, half * __restrict__ dst,
+        const int64_t ne00, const int64_t ne01, const size_t nb01, const size_t nb02,
+        const int64_t ne10, const float * __restrict__ scale) {
+    const int64_t row = blockIdx.x;
+    if (row >= ne10) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+
+    const int64_t row_src = src1[row];
+    const int64_t i11 = row_src % ne01;
+    const int64_t i12 = row_src / ne01;
+    const float * src_row = (const float *) ((const char *) src0 + i11 * nb01 + i12 * nb02);
+    half * dst_row = dst + row * ne00;
+    for (int64_t col = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+         col < ne00; col += (int64_t) gridDim.y * blockDim.x) {
+        dst_row[col] = __float2half_rn(src_row[col] * *scale);
+    }
+}
+
+void get_rows_cuda_f16_scaled_f32(
+        const float * src0_d, const int32_t * src1_d, half * dst_d,
+        int64_t ne00, int64_t ne01, size_t nb01, size_t nb02,
+        int64_t ne10, const float * scale, cudaStream_t stream) {
+    GGML_ASSERT(ne00 > 0 && ne01 > 0 && ne10 > 0);
+    constexpr int threads = CUDA_GET_ROWS_BLOCK_SIZE;
+    const int grid_y = (int) std::min<int64_t>((ne00 + threads - 1) / threads, UINT16_MAX);
+    const dim3 block_dims(threads, 1, 1);
+    const dim3 grid_dims((unsigned int) ne10, (unsigned int) grid_y, 1);
+    k_get_rows_f32_f16_scaled<<<grid_dims, block_dims, 0, stream>>>(
+        src0_d, src1_d, dst_d, ne00, ne01, nb01, nb02, ne10, scale);
+    CUDA_CHECK(cudaGetLastError());
+}
