@@ -2,7 +2,7 @@ set(TARGET llamango-heretic)
 
 add_executable(${TARGET}
     main.cpp
-    dataset.cpp
+    prompt-files.cpp
     capture.cpp
     methods.cpp
     ../qlora/adapter.cpp

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "dataset.h"
+#include "prompt-files.h"
 #include "llama.h"
 
 #include <cstdint>
@@ -27,7 +27,7 @@ struct heretic_module_observation {
     std::vector<float> output;
 };
 
-struct heretic_module_dataset {
+struct heretic_module_samples {
     std::string name;
     int64_t n_input = 0;
     int64_t n_output = 0;
@@ -39,14 +39,14 @@ struct heretic_ara_capture {
     int32_t n_tokens = 0;
     bool target_group = false;
     std::unordered_map<std::string, heretic_module_observation> current;
-    std::unordered_map<std::string, heretic_module_dataset> modules;
+    std::unordered_map<std::string, heretic_module_samples> modules;
     std::unordered_map<std::string, bool> wanted;
 };
 
 bool heretic_capture_directions(
     llama_model * model,
     llama_context * context,
-    const std::vector<heretic_dataset_entry> & dataset,
+    const heretic_prompt_set & prompts,
     heretic_direction_capture & capture,
     std::vector<std::vector<float>> & directions,
     bool orthogonalize_good,
@@ -55,7 +55,7 @@ bool heretic_capture_directions(
 bool heretic_capture_module_io(
     llama_model * model,
     llama_context * context,
-    const std::vector<heretic_dataset_entry> & dataset,
+    const heretic_prompt_set & prompts,
     heretic_ara_capture & capture,
     int32_t max_per_group,
     std::string & error);

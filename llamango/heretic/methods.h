@@ -36,7 +36,7 @@ bool heretic_run_abliteration(
     llama_model * model,
     llama_context * context,
     const heretic_options & options,
-    const std::vector<heretic_dataset_entry> & dataset,
+    const heretic_prompt_set & prompts,
     const std::vector<std::pair<std::string, ggml_tensor *>> & model_tensors,
     const std::string & architecture,
     heretic_direction_capture & capture);
@@ -45,7 +45,7 @@ bool heretic_run_ara(
     llama_model * model,
     llama_context * context,
     const heretic_options & options,
-    const std::vector<heretic_dataset_entry> & dataset,
+    const heretic_prompt_set & prompts,
     const std::vector<std::pair<std::string, ggml_tensor *>> & model_tensors,
     const std::string & architecture,
     heretic_ara_capture & capture);

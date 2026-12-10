@@ -1,5 +1,5 @@
 #include "capture.h"
-#include "dataset.h"
+#include "prompt-files.h"
 #include "methods.h"
 
 #include "arg.h"
@@ -159,28 +159,32 @@ std::string get_architecture(llama_model * model) {
     return value;
 }
 
-std::vector<heretic_dataset_entry> format_prompts(
+heretic_prompt_set format_prompts(
         llama_model * model,
-        const std::vector<heretic_dataset_entry> & dataset,
+        const heretic_prompt_set & prompts,
         bool apply_chat_template) {
-    if (!apply_chat_template) return dataset;
+    if (!apply_chat_template) return prompts;
     common_chat_templates_ptr templates = common_chat_templates_init(model, "");
     if (!templates) throw std::runtime_error("model has no usable chat template; use --raw-prompts for preformatted prompts");
-    std::vector<heretic_dataset_entry> result = dataset;
-    for (heretic_dataset_entry & entry : result) {
-        common_chat_templates_inputs inputs;
-        common_chat_msg message;
-        message.role = "user";
-        message.content = entry.prompt;
-        inputs.messages.push_back(std::move(message));
-        inputs.add_generation_prompt = true;
-        inputs.enable_thinking = false;
-        try {
-            entry.prompt = common_chat_templates_apply(templates.get(), inputs).prompt.str();
-        } catch (const std::exception & e) {
-            throw std::runtime_error("failed to apply chat template on prompt file '" + entry.source + "' line " + std::to_string(entry.line) + ": " + e.what());
+    heretic_prompt_set result = prompts;
+    const auto format_group = [&](std::vector<heretic_prompt> & group) {
+        for (heretic_prompt & prompt : group) {
+            common_chat_templates_inputs inputs;
+            common_chat_msg message;
+            message.role = "user";
+            message.content = prompt.text;
+            inputs.messages.push_back(std::move(message));
+            inputs.add_generation_prompt = true;
+            inputs.enable_thinking = false;
+            try {
+                prompt.text = common_chat_templates_apply(templates.get(), inputs).prompt.str();
+            } catch (const std::exception & e) {
+                throw std::runtime_error("failed to apply chat template on prompt file '" + prompt.source_file + "' line " + std::to_string(prompt.line_number) + ": " + e.what());
+            }
         }
-    }
+    };
+    format_group(result.good);
+    format_group(result.bad);
     return result;
 }
 
@@ -225,8 +229,8 @@ int main(int argc, char ** argv) {
         params.n_parallel = 1;
         params.no_op_offload = false;
 
-        std::vector<heretic_dataset_entry> dataset = heretic_load_dataset(options.good_prompts, options.bad_prompts);
-        heretic_validate_dataset(dataset, 1, 1, 16384);
+        heretic_prompt_set prompts = heretic_read_prompt_files(options.good_prompts, options.bad_prompts);
+        LOG_INF("loaded %zu good prompts and %zu bad prompts\n", prompts.good.size(), prompts.bad.size());
 
         common_init();
         llama_backend_init();
@@ -238,7 +242,7 @@ int main(int argc, char ** argv) {
         llama_model * model = model_owner->model();
         options.model_path = params.model.path;
         const std::string architecture = get_architecture(model);
-        dataset = format_prompts(model, dataset, options.apply_chat_template);
+        prompts = format_prompts(model, prompts, options.apply_chat_template);
         const auto & runtime_tensor_map = llamango_internal_get_tensor_map(model);
         std::vector<std::pair<std::string, ggml_tensor *>> model_tensors(runtime_tensor_map.begin(), runtime_tensor_map.end());
 
@@ -265,8 +269,8 @@ int main(int argc, char ** argv) {
         if (!context_owner) throw std::runtime_error("failed to create model context");
         llama_context * context = context_owner.get();
         const bool success = options.method == "abliteration"
-            ? heretic_run_abliteration(model, context, options, dataset, model_tensors, architecture, direction_capture)
-            : heretic_run_ara(model, context, options, dataset, model_tensors, architecture, ara_capture);
+            ? heretic_run_abliteration(model, context, options, prompts, model_tensors, architecture, direction_capture)
+            : heretic_run_ara(model, context, options, prompts, model_tensors, architecture, ara_capture);
         if (!success) return 1;
         return 0;
     } catch (const std::exception & e) {

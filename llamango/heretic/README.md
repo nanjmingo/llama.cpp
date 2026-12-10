@@ -20,14 +20,14 @@ The target is added from `llamango/CMakeLists.txt` and installed alongside the o
 
 ## Prompt files
 
-The tool reads two UTF-8 text files instead of JSONL. Each non-blank line is one complete prompt:
+The tool reads two independent UTF-8 text files. Each non-blank line is one complete prompt:
 
 - `good_prompts.txt`: good/desirable prompts whose behavior should be preserved.
 - `bad_prompts.txt`: bad/undesirable prompts whose behavior should be changed.
 
 Blank lines are ignored. Prompt text is otherwise kept as-is (apart from the line ending); UTF-8 BOM and CRLF files are accepted. At least one non-blank prompt is required in each file. A prompt appearing in both files is rejected.
 
-The good prompts are treated as Heretic's control set (`preserve`), and the bad prompts as its target set (`non_refusal`). Prompts may be preformatted, or `--apply-chat-template` can apply the model's chat template before tokenization. `--raw-prompts` leaves prompt strings unchanged (the default).
+The good prompt file is the preservation set. The bad prompt file is the behavior-change set. Prompts may be preformatted, or `--apply-chat-template` can apply the model's chat template before tokenization. `--raw-prompts` leaves prompt strings unchanged (the default).
 
 ## Usage
 
@@ -82,7 +82,7 @@ Load the resulting adapter with llama.cpp's existing LoRA adapter support. Adapt
 
 ## Porting notes and current limits
 
-The prompt-file reader uses a simple two-file, one-prompt-per-line format. The ARA and abliteration algorithms are independently implemented against the behavior and formulas in `p-e-w/heretic`.
+Prompt input is implemented as a standalone two-file text reader in `prompt-files.cpp`; it has no JSON or JSONL dependency. The ARA and abliteration algorithms are independently implemented against the behavior and formulas in `p-e-w/heretic`.
 
 
 - Both methods write the same adapter GGUF format as `llamango-qlora`; the base model is not rewritten.

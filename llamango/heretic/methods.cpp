@@ -370,7 +370,7 @@ bool optimize_ara_module(
         const std::string & name,
         const ggml_tensor * weight_tensor,
         const std::vector<tensor_entry> & all_model_tensors,
-        const heretic_module_dataset & data,
+        const heretic_module_samples & data,
         const heretic_options & options,
         int32_t rank,
         ggml_tensor * lora_a,
@@ -519,7 +519,7 @@ bool heretic_run_abliteration(
     llama_model * model,
     llama_context * context,
     const heretic_options & options,
-    const std::vector<heretic_dataset_entry> & dataset,
+    const heretic_prompt_set & prompts,
     const std::vector<std::pair<std::string, ggml_tensor *>> & model_tensors,
     const std::string & architecture,
     heretic_direction_capture & capture) {
@@ -536,7 +536,7 @@ bool heretic_run_abliteration(
     capture.n_embd = n_embd;
     std::vector<std::vector<float>> directions;
     std::string error;
-    if (!heretic_capture_directions(model, context, dataset, capture, directions, options.orthogonalize_direction, error)) {
+    if (!heretic_capture_directions(model, context, prompts, capture, directions, options.orthogonalize_direction, error)) {
         LOG_ERR("%s: %s\n", __func__, error.c_str());
         return false;
     }
@@ -587,7 +587,7 @@ bool heretic_run_ara(
     llama_model * model,
     llama_context * context,
     const heretic_options & options,
-    const std::vector<heretic_dataset_entry> & dataset,
+    const heretic_prompt_set & prompts,
     const std::vector<std::pair<std::string, ggml_tensor *>> & model_tensors,
     const std::string & architecture,
     heretic_ara_capture & capture) {
@@ -602,7 +602,7 @@ bool heretic_run_ara(
 
     for (const auto & item : candidate_tensors) capture.wanted[item.first] = true;
     std::string error;
-    if (!heretic_capture_module_io(model, context, dataset, capture, options.max_prompts_per_group, error)) {
+    if (!heretic_capture_module_io(model, context, prompts, capture, options.max_prompts_per_group, error)) {
         LOG_ERR("%s: %s\n", __func__, error.c_str());
         return false;
     }
