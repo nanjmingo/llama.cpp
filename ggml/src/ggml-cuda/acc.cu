@@ -34,6 +34,8 @@ static void acc_f32_cuda(const float * x, const float * y, float * dst, const in
     acc_f32<<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(x, y, dst, n_elements, ne10, ne11, ne12, ne13, s1, s2, s3, offset);
 }
 
+static void acc_f32_strided_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 void ggml_cuda_op_acc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -48,6 +50,11 @@ void ggml_cuda_op_acc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
 
+    if (!ggml_is_contiguous(src1)) {
+        acc_f32_strided_cuda(ctx, dst);
+        return;
+    }
+
     GGML_ASSERT(ggml_is_contiguous(src1));
     GGML_ASSERT(dst->nb[0] == ggml_element_size(dst));
     GGML_ASSERT(ggml_is_contiguously_allocated(dst));
@@ -58,4 +65,122 @@ void ggml_cuda_op_acc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t offset = dst->op_params[3] / sizeof(float);
 
     acc_f32_cuda(src0_d, src1_d, dst_d, ggml_nelements(dst), src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3], s1, s2, s3, offset, stream);
+}
+
+// Handle non-contiguous src1 tensors with strided source accesses.
+static __global__ void acc_f32_strided(const float * x, const float * y, float * dst, const int64_t ne,
+        const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t ne13,
+        const int64_t nb11, const int64_t nb12, const int64_t nb13,
+        const int64_t s11, const int64_t s12, const int64_t s13, const int64_t offset) {
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+
+    if (i >= ne) {
+        return;
+    }
+
+    int64_t src1_idx = i - offset;
+
+    int64_t tmp = src1_idx;
+    const int64_t i13 = tmp / s13;
+    tmp -= i13 * s13;
+    const int64_t i12 = tmp / s12;
+    tmp -= i12 * s12;
+    const int64_t i11 = tmp / s11;
+    tmp -= i11 * s11;
+    const int64_t i10 = tmp;
+
+    float val = x[i];
+    if (src1_idx >= 0 && i10 < ne10 && i11 < ne11 && i12 < ne12 && i13 < ne13) {
+        val += y[i10 + i11*nb11 + i12*nb12 + i13*nb13];
+    }
+    dst[i] = val;
+}
+
+// Scatter-add is used for in-place updates and for the out-of-place fallback.
+static __global__ void acc_f32_strided_scatter(const float * y, float * dst, const int64_t n_elements,
+        const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t ne13,
+        const int64_t nb11, const int64_t nb12, const int64_t nb13,
+        const int64_t s1, const int64_t s2, const int64_t s3, const int64_t offset) {
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+
+    if (i >= n_elements) {
+        return;
+    }
+
+    const int64_t i10 = i % ne10;
+    const int64_t i11 = (i / ne10) % ne11;
+    const int64_t i12 = (i / (ne10*ne11)) % ne12;
+    const int64_t i13 = i / (ne10*ne11*ne12);
+
+    dst[offset + i10 + i11*s1 + i12*s2 + i13*s3] +=
+        y[i10 + i11*nb11 + i12*nb12 + i13*nb13];
+}
+
+static void acc_f32_strided_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    const float * src0_d = (const float *) src0->data;
+    const float * src1_d = (const float *) src1->data;
+    float       * dst_d  = (float       *)  dst->data;
+
+    cudaStream_t stream = ctx.stream();
+    const size_t fs = sizeof(float);
+
+    GGML_ASSERT(dst->nb[0] == ggml_element_size(dst));
+    GGML_ASSERT(ggml_is_contiguously_allocated(dst));
+    GGML_ASSERT(src1->nb[0] == fs);
+    GGML_ASSERT(src1->nb[1] % fs == 0 && src1->nb[2] % fs == 0 && src1->nb[3] % fs == 0);
+
+    const int64_t s1     = dst->op_params[0] / fs;
+    const int64_t s2     = dst->op_params[1] / fs;
+    const int64_t s3     = dst->op_params[2] / fs;
+    const int64_t offset = dst->op_params[3] / fs;
+
+    const int64_t nb11 = src1->nb[1] / fs;
+    const int64_t nb12 = src1->nb[2] / fs;
+    const int64_t nb13 = src1->nb[3] / fs;
+    const int64_t n1 = ggml_nelements(src1);
+
+    if (dst_d == src0_d) {
+        if (n1 == 0) {
+            return;
+        }
+
+        const int num_blocks = (n1 + CUDA_ACC_BLOCK_SIZE - 1) / CUDA_ACC_BLOCK_SIZE;
+        acc_f32_strided_scatter<<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(src1_d, dst_d, n1,
+            src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+            nb11, nb12, nb13, s1, s2, s3, offset);
+        return;
+    }
+
+    // The output-driven kernel is valid when the destination view has non-overlapping,
+    // monotonically increasing row and plane strides.
+    const bool use_output_driven =
+        s1 > 0 && s1 >= src1->ne[0] &&
+        s2 > 0 && s2 / s1 >= src1->ne[1] &&
+        s3 > 0 && s3 / s2 >= src1->ne[2];
+
+    if (use_output_driven) {
+        const int64_t n_elements = ggml_nelements(dst);
+        if (n_elements == 0) {
+            return;
+        }
+
+        const int num_blocks = (n_elements + CUDA_ACC_BLOCK_SIZE - 1) / CUDA_ACC_BLOCK_SIZE;
+        acc_f32_strided<<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(src0_d, src1_d, dst_d, n_elements,
+            src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+            nb11, nb12, nb13, s1, s2, s3, offset);
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(dst_d, src0_d, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, stream));
+
+        if (n1 == 0) {
+            return;
+        }
+
+        const int num_blocks = (n1 + CUDA_ACC_BLOCK_SIZE - 1) / CUDA_ACC_BLOCK_SIZE;
+        acc_f32_strided_scatter<<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(src1_d, dst_d, n1,
+            src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+            nb11, nb12, nb13, s1, s2, s3, offset);
+    }
 }
