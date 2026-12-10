@@ -807,6 +807,7 @@ struct common_params {
     std::string tts_speaker_text = "";
 
     bool is_gen_docs = false; // whether we are running inside llama-gen-docs
+    bool no_alloc_kv_cache = false;
 };
 
 // call once at the start of a program if it uses libcommon
