@@ -2176,7 +2176,6 @@ static bool ggml_cuda_mul_mat_use_cublas_for_src1_precision(const ggml_tensor * 
 static void ggml_cuda_mul_mat_cublas(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const void * alpha_override = nullptr, const void * beta_override = nullptr) {
-    const cudaStream_t main_stream = ctx.stream();
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     const ggml_prec src1_prec = ggml_prec_get_src(dst, 1);
@@ -2333,7 +2332,7 @@ static void ggml_cuda_mul_mat_cublas(
 
             if (apply_src1_scale) {
                 GGML_ASSERT(compute_type == GGML_TYPE_F16 && src1_scale != nullptr);
-                ggml_cuda_f16_scale_convert(input, (half *) buffer, src1_scale, main_stream);
+                ggml_cuda_f16_scale_convert(input, (half *) buffer, src1_scale, ctx.stream());
                 return converted;
             }
 
@@ -2349,11 +2348,11 @@ static void ggml_cuda_mul_mat_cublas(
                     if (contiguous) {
                         const auto convert_func = traits::convert(input->type);
                         GGML_ASSERT(convert_func != nullptr);
-                        convert_func(input->data, buffer, ggml_nelements(input), main_stream);
+                        convert_func(input->data, (float *) buffer, ggml_nelements(input), ctx.stream());
                     } else {
                         const auto convert_func = traits::convert_nc(input->type);
                         GGML_ASSERT(convert_func != nullptr);
-                        convert_func(input->data, buffer, input->ne[0], input->ne[1], input->ne[2], input->ne[3], s01, s02, s03, main_stream);
+                        convert_func(input->data, (float *) buffer, input->ne[0], input->ne[1], input->ne[2], input->ne[3], s01, s02, s03, ctx.stream());
                     }
                 } break;
                 case GGML_TYPE_BF16: {
@@ -2361,11 +2360,11 @@ static void ggml_cuda_mul_mat_cublas(
                     if (contiguous) {
                         const auto convert_func = traits::convert(input->type);
                         GGML_ASSERT(convert_func != nullptr);
-                        convert_func(input->data, buffer, ggml_nelements(input), main_stream);
+                        convert_func(input->data, (nv_bfloat16 *) buffer, ggml_nelements(input), ctx.stream());
                     } else {
                         const auto convert_func = traits::convert_nc(input->type);
                         GGML_ASSERT(convert_func != nullptr);
-                        convert_func(input->data, buffer, input->ne[0], input->ne[1], input->ne[2], input->ne[3], s01, s02, s03, main_stream);
+                        convert_func(input->data, (nv_bfloat16 *) buffer, input->ne[0], input->ne[1], input->ne[2], input->ne[3], s01, s02, s03, ctx.stream());
                     }
                 } break;
                 case GGML_TYPE_F16: {
@@ -2373,11 +2372,11 @@ static void ggml_cuda_mul_mat_cublas(
                     if (contiguous) {
                         const auto convert_func = traits::convert(input->type);
                         GGML_ASSERT(convert_func != nullptr);
-                        convert_func(input->data, buffer, ggml_nelements(input), main_stream);
+                        convert_func(input->data, (half *) buffer, ggml_nelements(input), ctx.stream());
                     } else {
                         const auto convert_func = traits::convert_nc(input->type);
                         GGML_ASSERT(convert_func != nullptr);
-                        convert_func(input->data, buffer, input->ne[0], input->ne[1], input->ne[2], input->ne[3], s01, s02, s03, main_stream);
+                        convert_func(input->data, (half *) buffer, input->ne[0], input->ne[1], input->ne[2], input->ne[3], s01, s02, s03, ctx.stream());
                     }
                 } break;
                 default:
