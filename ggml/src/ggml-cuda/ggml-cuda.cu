@@ -2176,6 +2176,7 @@ static bool ggml_cuda_mul_mat_use_cublas_for_src1_precision(const ggml_tensor * 
 static void ggml_cuda_mul_mat_cublas(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const void * alpha_override = nullptr, const void * beta_override = nullptr) {
+    const cudaStream_t main_stream = ctx.stream();
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     const ggml_prec src1_prec = ggml_prec_get_src(dst, 1);
