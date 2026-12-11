@@ -190,9 +190,9 @@ static void acc_f32_strided_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
 
         const int num_blocks = (n1 + CUDA_ACC_BLOCK_SIZE - 1) / CUDA_ACC_BLOCK_SIZE;
-        if (n1 <= std::numeric_limits<uint32_t>::max()) {
-            // For a dimension > 2^31, n1 <= UINT32_MAX guarantees that its input is
-            // smaller than the divisor, so q = 0 and r = input.
+        if (n1 <= std::numeric_limits<int32_t>::max()) {
+            // The shared fastdiv helper is used only for inputs <= INT32_MAX.
+            // For a dimension > 2^31, the quotient is therefore always zero.
             const uint3 fast_ne10 = src1->ne[0] > (int64_t{1} << 31)
                 ? make_uint3(0, 0, (uint32_t) src1->ne[0]) : init_fastdiv_values(src1->ne[0]);
             const uint3 fast_ne11 = src1->ne[1] > (int64_t{1} << 31)
@@ -225,11 +225,12 @@ static void acc_f32_strided_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
 
         const int num_blocks = (n_elements + CUDA_ACC_BLOCK_SIZE - 1) / CUDA_ACC_BLOCK_SIZE;
-        if (n_elements <= std::numeric_limits<uint32_t>::max()) {
+        if (n_elements <= std::numeric_limits<int32_t>::max() && offset >= 0) {
             GGML_ASSERT(s1 > 0 && s2 > 0 && s3 > 0);
-            const uint3 fast_s3 = init_fastdiv_values(s3);
-            const uint3 fast_s2 = init_fastdiv_values(s2);
-            const uint3 fast_s1 = init_fastdiv_values(s1);
+            // For divisors > 2^31, the quotient is always zero for this input range.
+            const uint3 fast_s3 = s3 > (int64_t{1} << 31) ? make_uint3(0, 0, 0) : init_fastdiv_values(s3);
+            const uint3 fast_s2 = s2 > (int64_t{1} << 31) ? make_uint3(0, 0, 0) : init_fastdiv_values(s2);
+            const uint3 fast_s1 = s1 > (int64_t{1} << 31) ? make_uint3(0, 0, 0) : init_fastdiv_values(s1);
             acc_f32_strided<true><<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(src0_d, src1_d, dst_d, n_elements,
                 src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
                 nb11, nb12, nb13, s1, s2, s3, offset, fast_s3, fast_s2, fast_s1);
@@ -247,9 +248,9 @@ static void acc_f32_strided_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
 
         const int num_blocks = (n1 + CUDA_ACC_BLOCK_SIZE - 1) / CUDA_ACC_BLOCK_SIZE;
-        if (n1 <= std::numeric_limits<uint32_t>::max()) {
-            // For a dimension > 2^31, n1 <= UINT32_MAX guarantees that its input is
-            // smaller than the divisor, so q = 0 and r = input.
+        if (n1 <= std::numeric_limits<int32_t>::max()) {
+            // The shared fastdiv helper is used only for inputs <= INT32_MAX.
+            // For a dimension > 2^31, the quotient is therefore always zero.
             const uint3 fast_ne10 = src1->ne[0] > (int64_t{1} << 31)
                 ? make_uint3(0, 0, (uint32_t) src1->ne[0]) : init_fastdiv_values(src1->ne[0]);
             const uint3 fast_ne11 = src1->ne[1] > (int64_t{1} << 31)

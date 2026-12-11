@@ -23,10 +23,11 @@ static __device__ __forceinline__ void ggml_cuda_f16_scale_values(
     scales[1] = __uint_as_float((unsigned int) (127 - exponent) << 23);
 }
 
-template <bool is_contiguous, int n_warps>
+template <bool is_contiguous, bool use_fast_div, int n_warps>
 static __global__ void ggml_cuda_f16_scale_absmax_kernel(
         const char * __restrict__ src,
         const size_t nb0, const size_t nb1, const size_t nb2, const size_t nb3,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2,
         const int64_t n_elements, unsigned int * __restrict__ absmax_bits,
         const uint3 ne0_fdv, const uint3 ne1_fdv, const uint3 ne2_fdv) {
     static_assert(n_warps > 0 && n_warps <= WARP_SIZE,
@@ -82,12 +83,27 @@ static __global__ void ggml_cuda_f16_scale_absmax_kernel(
         }
     } else {
         for (int64_t i = tid; i < n_elements; i += stride) {
-            const uint32_t flat = static_cast<uint32_t>(i);
-            const uint2 d0 = fast_div_modulo(flat, ne0_fdv);
-            const uint2 d1 = fast_div_modulo(d0.x, ne1_fdv);
-            const uint2 d2 = fast_div_modulo(d1.x, ne2_fdv);
-            const float value = *(const float *) (src + (size_t) d0.y * nb0 +
-                (size_t) d1.y * nb1 + (size_t) d2.y * nb2 + (size_t) d2.x * nb3);
+            int64_t i0;
+            int64_t i1;
+            int64_t i2;
+            int64_t i3;
+            if constexpr (use_fast_div) {
+                const uint32_t flat = static_cast<uint32_t>(i);
+                const uint2 d0 = fast_div_modulo(flat, ne0_fdv);
+                const uint2 d1 = fast_div_modulo(d0.x, ne1_fdv);
+                const uint2 d2 = fast_div_modulo(d1.x, ne2_fdv);
+                i0 = d0.y;
+                i1 = d1.y;
+                i2 = d2.y;
+                i3 = d2.x;
+            } else {
+                i0 = i % ne0;
+                i1 = (i / ne0) % ne1;
+                i2 = (i / (ne0 * ne1)) % ne2;
+                i3 = i / (ne0 * ne1 * ne2);
+            }
+            const float value = *(const float *) (src + (size_t) i0 * nb0 +
+                (size_t) i1 * nb1 + (size_t) i2 * nb2 + (size_t) i3 * nb3);
 
             const float abs_value = fabsf(value);
             if (isfinite(abs_value)) {
@@ -169,10 +185,11 @@ static __global__ void ggml_cuda_f16_scale_tensor_kernel(
 }
 
 // Convert an F32 tensor to F16 while applying the scale in the same pass.
-template <bool is_contiguous>
+template <bool is_contiguous, bool use_fast_div>
 static __global__ void ggml_cuda_f16_scale_convert_kernel(
         const char * __restrict__ src, half * __restrict__ dst,
         const size_t nb0, const size_t nb1, const size_t nb2, const size_t nb3,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2,
         const int64_t n_elements, const float * __restrict__ scale,
         const uint3 ne0_fdv, const uint3 ne1_fdv, const uint3 ne2_fdv) {
     const int64_t stride = (int64_t) blockDim.x * gridDim.x;
@@ -214,12 +231,27 @@ static __global__ void ggml_cuda_f16_scale_convert_kernel(
         }
     } else {
         for (int64_t i = tid; i < n_elements; i += stride) {
-            const uint32_t flat = static_cast<uint32_t>(i);
-            const uint2 d0 = fast_div_modulo(flat, ne0_fdv);
-            const uint2 d1 = fast_div_modulo(d0.x, ne1_fdv);
-            const uint2 d2 = fast_div_modulo(d1.x, ne2_fdv);
-            const float value = *(const float *) (src + (size_t) d0.y * nb0 +
-                (size_t) d1.y * nb1 + (size_t) d2.y * nb2 + (size_t) d2.x * nb3);
+            int64_t i0;
+            int64_t i1;
+            int64_t i2;
+            int64_t i3;
+            if constexpr (use_fast_div) {
+                const uint32_t flat = static_cast<uint32_t>(i);
+                const uint2 d0 = fast_div_modulo(flat, ne0_fdv);
+                const uint2 d1 = fast_div_modulo(d0.x, ne1_fdv);
+                const uint2 d2 = fast_div_modulo(d1.x, ne2_fdv);
+                i0 = d0.y;
+                i1 = d1.y;
+                i2 = d2.y;
+                i3 = d2.x;
+            } else {
+                i0 = i % ne0;
+                i1 = (i / ne0) % ne1;
+                i2 = (i / (ne0 * ne1)) % ne2;
+                i3 = i / (ne0 * ne1 * ne2);
+            }
+            const float value = *(const float *) (src + (size_t) i0 * nb0 +
+                (size_t) i1 * nb1 + (size_t) i2 * nb2 + (size_t) i3 * nb3);
             dst[i] = __float2half_rn(value * scale_value);
         }
     }
@@ -238,19 +270,27 @@ static void ggml_cuda_f16_scale_init(
     CUDA_CHECK(cudaMemsetAsync(absmax_bits, 0, sizeof(unsigned int), stream));
     if (ggml_is_contiguous(src)) {
         const uint3 unused_fdv = make_uint3(0, 0, 1);
-        ggml_cuda_f16_scale_absmax_kernel<true, n_warps><<<blocks, threads, 0, stream>>>(
+        ggml_cuda_f16_scale_absmax_kernel<true, true, n_warps><<<blocks, threads, 0, stream>>>(
             (const char *) src->data,
             src->nb[0], src->nb[1], src->nb[2], src->nb[3],
+            src->ne[0], src->ne[1], src->ne[2],
             n_elements, absmax_bits, unused_fdv, unused_fdv, unused_fdv);
-    } else {
-        GGML_ASSERT(n_elements <= std::numeric_limits<uint32_t>::max());
+    } else if (n_elements <= std::numeric_limits<int32_t>::max()) {
         const uint3 ne0_fdv = init_fastdiv_values((uint64_t) src->ne[0]);
         const uint3 ne1_fdv = init_fastdiv_values((uint64_t) src->ne[1]);
         const uint3 ne2_fdv = init_fastdiv_values((uint64_t) src->ne[2]);
-        ggml_cuda_f16_scale_absmax_kernel<false, n_warps><<<blocks, threads, 0, stream>>>(
+        ggml_cuda_f16_scale_absmax_kernel<false, true, n_warps><<<blocks, threads, 0, stream>>>(
             (const char *) src->data,
             src->nb[0], src->nb[1], src->nb[2], src->nb[3],
+            src->ne[0], src->ne[1], src->ne[2],
             n_elements, absmax_bits, ne0_fdv, ne1_fdv, ne2_fdv);
+    } else {
+        const uint3 unused_fdv = make_uint3(0, 0, 0);
+        ggml_cuda_f16_scale_absmax_kernel<false, false, n_warps><<<blocks, threads, 0, stream>>>(
+            (const char *) src->data,
+            src->nb[0], src->nb[1], src->nb[2], src->nb[3],
+            src->ne[0], src->ne[1], src->ne[2],
+            n_elements, absmax_bits, unused_fdv, unused_fdv, unused_fdv);
     }
     CUDA_CHECK(cudaGetLastError());
     if (initialize_beta_one && initialize_beta_zero) {
@@ -301,19 +341,27 @@ static void ggml_cuda_f16_scale_convert(
     const int blocks = (int) std::min<int64_t>((n_elements + threads - 1) / threads, 4096);
     if (ggml_is_contiguous(src)) {
         const uint3 unused_fdv = make_uint3(0, 0, 1);
-        ggml_cuda_f16_scale_convert_kernel<true><<<blocks, threads, 0, stream>>>(
+        ggml_cuda_f16_scale_convert_kernel<true, true><<<blocks, threads, 0, stream>>>(
             (const char *) src->data, dst,
             src->nb[0], src->nb[1], src->nb[2], src->nb[3],
+            src->ne[0], src->ne[1], src->ne[2],
             n_elements, scale, unused_fdv, unused_fdv, unused_fdv);
-    } else {
-        GGML_ASSERT(n_elements <= std::numeric_limits<uint32_t>::max());
+    } else if (n_elements <= std::numeric_limits<int32_t>::max()) {
         const uint3 ne0_fdv = init_fastdiv_values((uint64_t) src->ne[0]);
         const uint3 ne1_fdv = init_fastdiv_values((uint64_t) src->ne[1]);
         const uint3 ne2_fdv = init_fastdiv_values((uint64_t) src->ne[2]);
-        ggml_cuda_f16_scale_convert_kernel<false><<<blocks, threads, 0, stream>>>(
+        ggml_cuda_f16_scale_convert_kernel<false, true><<<blocks, threads, 0, stream>>>(
             (const char *) src->data, dst,
             src->nb[0], src->nb[1], src->nb[2], src->nb[3],
+            src->ne[0], src->ne[1], src->ne[2],
             n_elements, scale, ne0_fdv, ne1_fdv, ne2_fdv);
+    } else {
+        const uint3 unused_fdv = make_uint3(0, 0, 0);
+        ggml_cuda_f16_scale_convert_kernel<false, false><<<blocks, threads, 0, stream>>>(
+            (const char *) src->data, dst,
+            src->nb[0], src->nb[1], src->nb[2], src->nb[3],
+            src->ne[0], src->ne[1], src->ne[2],
+            n_elements, scale, unused_fdv, unused_fdv, unused_fdv);
     }
     CUDA_CHECK(cudaGetLastError());
 }
