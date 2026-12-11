@@ -357,26 +357,67 @@ static __global__ void mul_mat_id_back_gather_kernel(
         dst_t * __restrict__ gathered,
         const int64_t output_offset,
         const int64_t chunk_dim,
-        const int64_t n_used,
         const int64_t grad_nb0,
         const int64_t grad_nb1,
         const int64_t grad_nb2,
-        const float * scale) {
+        const uint3 n_used_fdv,
+        const float * scale,
+        const bool vectorize) {
     const int64_t route_idx = blockIdx.y;
-    const int64_t route = pairs[route_idx];
-    const int64_t used = route % n_used;
-    const int64_t token = route / n_used;
+    const uint32_t route = static_cast<uint32_t>(pairs[route_idx]);
+    const uint2 route_parts = fast_div_modulo(route, n_used_fdv);
+    const int64_t used = route_parts.y;
+    const int64_t token = route_parts.x;
 
     const float * grad_route = grad + used * grad_nb1 + token * grad_nb2;
     dst_t * gathered_route = gathered + route_idx * chunk_dim;
 
-    for (int64_t row = blockIdx.x * blockDim.x + threadIdx.x;
-         row < chunk_dim; row += gridDim.x * blockDim.x) {
-        float value = grad_route[(output_offset + row) * grad_nb0];
-        if constexpr (std::is_same_v<dst_t, half>) {
-            value *= scale == nullptr ? 1.0f : *scale;
+    if (vectorize) {
+        const int64_t n_vectors = chunk_dim / 4;
+        for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x;
+             i < n_vectors; i += gridDim.x * blockDim.x) {
+            const float4 value = *reinterpret_cast<const float4 *>(
+                grad_route + output_offset + i * 4);
+            if constexpr (std::is_same_v<dst_t, float>) {
+                *reinterpret_cast<float4 *>(gathered_route + i * 4) = value;
+            } else if constexpr (std::is_same_v<dst_t, half>) {
+                const float factor = scale == nullptr ? 1.0f : *scale;
+                half2 * dst_h2 = reinterpret_cast<half2 *>(gathered_route + i * 4);
+                dst_h2[0] = __floats2half2_rn(value.x * factor, value.y * factor);
+                dst_h2[1] = __floats2half2_rn(value.z * factor, value.w * factor);
+            } else {
+                static_assert(std::is_same_v<dst_t, nv_bfloat16>);
+#ifdef GGML_USE_MUSA
+                gathered_route[i * 4 + 0] = ggml_cuda_cast<dst_t>(value.x);
+                gathered_route[i * 4 + 1] = ggml_cuda_cast<dst_t>(value.y);
+                gathered_route[i * 4 + 2] = ggml_cuda_cast<dst_t>(value.z);
+                gathered_route[i * 4 + 3] = ggml_cuda_cast<dst_t>(value.w);
+#else
+                nv_bfloat162 * dst_bf162 = reinterpret_cast<nv_bfloat162 *>(gathered_route + i * 4);
+                dst_bf162[0] = __float22bfloat162_rn(make_float2(value.x, value.y));
+                dst_bf162[1] = __float22bfloat162_rn(make_float2(value.z, value.w));
+#endif // GGML_USE_MUSA
+            }
         }
-        gathered_route[row] = ggml_cuda_cast<dst_t>(value);
+
+        const int64_t tail_begin = n_vectors * 4;
+        for (int64_t row = tail_begin + blockIdx.x * blockDim.x + threadIdx.x;
+             row < chunk_dim; row += gridDim.x * blockDim.x) {
+            float value = grad_route[(output_offset + row) * grad_nb0];
+            if constexpr (std::is_same_v<dst_t, half>) {
+                value *= scale == nullptr ? 1.0f : *scale;
+            }
+            gathered_route[row] = ggml_cuda_cast<dst_t>(value);
+        }
+    } else {
+        for (int64_t row = blockIdx.x * blockDim.x + threadIdx.x;
+             row < chunk_dim; row += gridDim.x * blockDim.x) {
+            float value = grad_route[(output_offset + row) * grad_nb0];
+            if constexpr (std::is_same_v<dst_t, half>) {
+                value *= scale == nullptr ? 1.0f : *scale;
+            }
+            gathered_route[row] = ggml_cuda_cast<dst_t>(value);
+        }
     }
 }
 
@@ -388,16 +429,24 @@ static void mul_mat_id_back_gather(
         const int64_t output_offset,
         const int64_t chunk_dim,
         const int64_t route_count,
-        const int64_t n_used,
         const int64_t grad_nb0,
         const int64_t grad_nb1,
         const int64_t grad_nb2,
+        const uint3 n_used_fdv,
         const float * scale,
         cudaStream_t stream) {
-    const dim3 grid((chunk_dim + 255) / 256, route_count, 1);
+    const bool destination_aligned = std::is_same_v<dst_t, float>
+        ? chunk_dim % 4 == 0
+        : chunk_dim % 2 == 0;
+    const bool vectorize = chunk_dim >= 4 && destination_aligned &&
+        output_offset % 4 == 0 && grad_nb0 == 1 && grad_nb1 % 4 == 0 && grad_nb2 % 4 == 0 &&
+        (reinterpret_cast<uintptr_t>(grad) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(gathered) & 15) == 0;
+    const int64_t work_items = vectorize ? (chunk_dim + 3) / 4 : chunk_dim;
+    const dim3 grid((work_items + 255) / 256, route_count, 1);
     mul_mat_id_back_gather_kernel<<<grid, 256, 0, stream>>>(
-        grad, pairs, gathered, output_offset, chunk_dim, n_used,
-        grad_nb0, grad_nb1, grad_nb2, scale);
+        grad, pairs, gathered, output_offset, chunk_dim,
+        grad_nb0, grad_nb1, grad_nb2, n_used_fdv, scale, vectorize);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -406,22 +455,33 @@ static __global__ void mul_mat_id_back_scatter_store_kernel(
         const int32_t * __restrict__ pairs,
         float * __restrict__ dst,
         const int64_t input_dim,
-        const int64_t n_used,
-        const int64_t n_slots,
         const int64_t dst_nb1,
         const int64_t dst_nb2,
-        const float * scale) {
+        const uint3 n_used_fdv,
+        const uint3 n_slots_fdv,
+        const bool vectorize) {
     const int64_t route_idx = blockIdx.y;
-    const int64_t route = pairs[route_idx];
-    const int64_t used = route % n_used;
-    const int64_t token = route / n_used;
-    const int64_t slot = used % n_slots;
+    const uint32_t route = static_cast<uint32_t>(pairs[route_idx]);
+    const uint2 route_parts = fast_div_modulo(route, n_used_fdv);
+    const int64_t used = route_parts.y;
+    const int64_t token = route_parts.x;
+    const int64_t slot = fast_div_modulo(static_cast<uint32_t>(used), n_slots_fdv).y;
     float * dst_route = (float *) ((char *) dst + slot * dst_nb1 + token * dst_nb2);
     const float * src_route = input_gradient + route_idx * input_dim;
 
-    for (int64_t col = blockIdx.x * blockDim.x + threadIdx.x;
-         col < input_dim; col += gridDim.x * blockDim.x) {
-        dst_route[col] = src_route[col] * (scale == nullptr ? 1.0f : *scale);
+    if (vectorize) {
+        const int64_t n_vectors = input_dim / 4;
+        const float4 * src_vec = reinterpret_cast<const float4 *>(src_route);
+        float4 * dst_vec = reinterpret_cast<float4 *>(dst_route);
+        for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x;
+             i < n_vectors; i += gridDim.x * blockDim.x) {
+            dst_vec[i] = src_vec[i];
+        }
+    } else {
+        for (int64_t col = blockIdx.x * blockDim.x + threadIdx.x;
+             col < input_dim; col += gridDim.x * blockDim.x) {
+            dst_route[col] = src_route[col];
+        }
     }
 }
 
@@ -491,8 +551,6 @@ static void mul_mat_id_back_compute(
         float * dst_ptr,
         const int64_t input_dim,
         const int64_t output_dim,
-        const int64_t n_used,
-        const int64_t n_slots,
         const int64_t weight_chunk_capacity,
         const int64_t grad_nb0,
         const int64_t grad_nb1,
@@ -506,15 +564,22 @@ static void mul_mat_id_back_compute(
         compute_t * gathered,
         float * input_gradient,
         const float * gather_scale,
-        const float * scatter_scale,
+        const float * gemm_alpha_scale,
         const cudaDataType_t data_type,
         cublasHandle_t handle,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const uint3 n_used_fdv,
+        const uint3 n_slots_fdv) {
     constexpr ggml_type compute_weight_type = std::is_same_v<compute_t, half> ? GGML_TYPE_F16 :
         std::is_same_v<compute_t, nv_bfloat16> ? GGML_TYPE_BF16 : GGML_TYPE_F32;
-    const float alpha = 1.0f;
-    const float beta_zero = 0.0f;
-    const float beta_one = 1.0f;
+    const float alpha_host = 1.0f;
+    const float beta_zero_host = 0.0f;
+    const float beta_one_host = 1.0f;
+    GGML_ASSERT((gather_scale == nullptr) == (gemm_alpha_scale == nullptr));
+    // F16 gather applies scales[0]; the inverse scale is folded into GEMM alpha.
+    const float * const alpha = gemm_alpha_scale == nullptr ? &alpha_host : gemm_alpha_scale;
+    const float * const beta_zero = gather_scale == nullptr ? &beta_zero_host : gather_scale + 3;
+    const float * const beta_one = gather_scale == nullptr ? &beta_one_host : gather_scale + 2;
 
     for (size_t expert = 0; expert < expert_tiles.size(); ++expert) {
         const int64_t route_begin = offsets[expert];
@@ -542,20 +607,25 @@ static void mul_mat_id_back_compute(
 
             if constexpr (std::is_same_v<compute_t, float>) {
                 mul_mat_id_back_gather(
-                    grad_ptr, route_pairs, gathered, 0, output_dim, route_count, n_used,
-                    grad_nb0, grad_nb1, grad_nb2, nullptr, stream);
+                    grad_ptr, route_pairs, gathered, 0, output_dim, route_count,
+                    grad_nb0, grad_nb1, grad_nb2, n_used_fdv, nullptr, stream);
 
                 if (as->type == GGML_TYPE_F32) {
                     mul_mat_id_back_gemm(
                         handle, static_cast<int>(input_dim), static_cast<int>(route_count),
-                        static_cast<int>(output_dim), &alpha,
+                        static_cast<int>(output_dim), &alpha_host,
                         (const float *) expert_weights, static_cast<int>(input_dim),
-                        gathered, static_cast<int>(output_dim), &beta_zero,
+                        gathered, static_cast<int>(output_dim), &beta_zero_host,
                         input_gradient, static_cast<int>(input_dim), data_type);
-                    const dim3 scatter_grid((input_dim + 255) / 256, route_count, 1);
+                    const bool vectorize_scatter = input_dim >= 4 && input_dim % 4 == 0 &&
+                        dst_nb1 % 4 == 0 && dst_nb2 % 4 == 0 &&
+                        (reinterpret_cast<uintptr_t>(input_gradient) & 15) == 0 &&
+                        (reinterpret_cast<uintptr_t>(dst_ptr) & 15) == 0;
+                    const int64_t scatter_work_items = vectorize_scatter ? input_dim / 4 : input_dim;
+                    const dim3 scatter_grid((scatter_work_items + 255) / 256, route_count, 1);
                     mul_mat_id_back_scatter_store_kernel<<<scatter_grid, 256, 0, stream>>>(
-                        input_gradient, route_pairs, dst_ptr, input_dim, n_used, n_slots,
-                        dst_nb1, dst_nb2, nullptr);
+                        input_gradient, route_pairs, dst_ptr, input_dim,
+                        dst_nb1, dst_nb2, n_used_fdv, n_slots_fdv, vectorize_scatter);
                     CUDA_CHECK(cudaGetLastError());
                     continue;
                 }
@@ -564,7 +634,7 @@ static void mul_mat_id_back_compute(
             for (int64_t output_offset = 0; output_offset < output_dim; output_offset += weight_chunk_capacity) {
                 const int64_t chunk_dim = std::min(weight_chunk_capacity, output_dim - output_offset);
                 const char * weight_chunk = expert_weights + output_offset * as->nb[1];
-                const float * beta = output_offset == 0 ? &beta_zero : &beta_one;
+                const float * beta = output_offset == 0 ? beta_zero : beta_one;
 
                 const compute_t * gathered_chunk;
                 int gathered_lda;
@@ -573,8 +643,8 @@ static void mul_mat_id_back_compute(
                     gathered_lda = static_cast<int>(output_dim);
                 } else {
                     mul_mat_id_back_gather(
-                        grad_ptr, route_pairs, gathered, output_offset, chunk_dim, route_count, n_used,
-                        grad_nb0, grad_nb1, grad_nb2, gather_scale, stream);
+                        grad_ptr, route_pairs, gathered, output_offset, chunk_dim, route_count,
+                        grad_nb0, grad_nb1, grad_nb2, n_used_fdv, gather_scale, stream);
                     gathered_chunk = gathered;
                     gathered_lda = static_cast<int>(chunk_dim);
                 }
@@ -594,15 +664,20 @@ static void mul_mat_id_back_compute(
 
                 mul_mat_id_back_gemm(
                     handle, static_cast<int>(input_dim), static_cast<int>(route_count),
-                    static_cast<int>(chunk_dim), &alpha, weights, static_cast<int>(input_dim),
+                    static_cast<int>(chunk_dim), alpha, weights, static_cast<int>(input_dim),
                     gathered_chunk, gathered_lda, beta, input_gradient,
                     static_cast<int>(input_dim), data_type);
             }
 
-            const dim3 scatter_grid((input_dim + 255) / 256, route_count, 1);
+            const bool vectorize_scatter = input_dim >= 4 && input_dim % 4 == 0 &&
+                dst_nb1 % 4 == 0 && dst_nb2 % 4 == 0 &&
+                (reinterpret_cast<uintptr_t>(input_gradient) & 15) == 0 &&
+                (reinterpret_cast<uintptr_t>(dst_ptr) & 15) == 0;
+            const int64_t scatter_work_items = vectorize_scatter ? input_dim / 4 : input_dim;
+            const dim3 scatter_grid((scatter_work_items + 255) / 256, route_count, 1);
             mul_mat_id_back_scatter_store_kernel<<<scatter_grid, 256, 0, stream>>>(
-                input_gradient, route_pairs, dst_ptr, input_dim, n_used, n_slots,
-                dst_nb1, dst_nb2, scatter_scale);
+                input_gradient, route_pairs, dst_ptr, input_dim,
+                dst_nb1, dst_nb2, n_used_fdv, n_slots_fdv, vectorize_scatter);
             CUDA_CHECK(cudaGetLastError());
         }
     }
@@ -628,6 +703,7 @@ void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int64_t n_tokens = ids->ne[1];
     const int64_t n_slots = b_like->ne[1];
     const int64_t n_experts = as->ne[2];
+    GGML_ASSERT(n_used == 0 || n_tokens <= std::numeric_limits<int64_t>::max() / n_used);
     const int64_t n_routes = n_used * n_tokens;
     GGML_ASSERT(input_dim > 0 && output_dim > 0 && n_slots > 0);
     GGML_ASSERT(n_routes <= std::numeric_limits<int32_t>::max());
@@ -650,6 +726,10 @@ void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if (n_routes == 0) {
         return;
     }
+    GGML_ASSERT(n_used <= std::numeric_limits<int32_t>::max());
+    GGML_ASSERT(n_slots <= std::numeric_limits<int32_t>::max());
+    const uint3 n_used_fdv = init_fastdiv_values(static_cast<uint64_t>(n_used));
+    const uint3 n_slots_fdv = init_fastdiv_values(static_cast<uint64_t>(n_slots));
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec compute_type = ggml_prec_get_src(dst, 1);
@@ -666,11 +746,11 @@ void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     constexpr int64_t max_route_batch_capacity = 256;
     constexpr size_t max_weight_temp_bytes = 64u * 1024u * 1024u;
     constexpr size_t max_route_temp_bytes = 32u * 1024u * 1024u;
-
-    size_t free_memory = 0;
-    size_t total_memory = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_memory, &total_memory));
-    const size_t weight_temp_budget = std::min(max_weight_temp_bytes, free_memory / 16);
+    const auto & device_info = ggml_cuda_info().devices[ctx.device];
+    const size_t device_vram = device_info.total_vram;
+    GGML_ASSERT(device_vram > 0);
+    // Use the virtual device's total VRAM instead of querying transient free VRAM.
+    const size_t weight_temp_budget = std::max<size_t>(1, std::min(max_weight_temp_bytes, device_vram / 16));
     const size_t compute_type_size = use_fp16 || use_bf16 ? sizeof(half) : sizeof(float);
     const size_t bytes_per_output = static_cast<size_t>(input_dim) * compute_type_size;
     const int64_t memory_limited_chunk = bytes_per_output == 0 ? output_dim :
@@ -678,7 +758,7 @@ void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int64_t weight_chunk_capacity = std::min(output_dim,
         std::max<int64_t>(1, memory_limited_chunk));
 
-    const size_t route_temp_budget = std::min(max_route_temp_bytes, free_memory / 32);
+    const size_t route_temp_budget = std::max<size_t>(1, std::min(max_route_temp_bytes, device_vram / 32));
     const size_t gathered_dim_per_route = static_cast<size_t>(use_fp32 ? output_dim : weight_chunk_capacity);
     const size_t gathered_bytes_per_route = gathered_dim_per_route * compute_type_size;
     const size_t gradient_bytes_per_route = static_cast<size_t>(input_dim) * sizeof(float);
@@ -734,8 +814,8 @@ void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     ggml_cuda_pool_alloc<float> grad_scales(ctx.pool());
     if (use_fp16) {
         grad_absmax.alloc(1);
-        grad_scales.alloc(2);
-        ggml_cuda_f16_scale_init(grad, grad_absmax.ptr, grad_scales.ptr, stream);
+        grad_scales.alloc(4);
+        ggml_cuda_f16_scale_init(grad, grad_absmax.ptr, grad_scales.ptr, stream, true, true);
     }
 
     ggml_cuda_pool_alloc<float> weights_f32(ctx.pool());
@@ -765,6 +845,13 @@ void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
     cublasHandle_t handle = ctx.cublas_handle();
     CUBLAS_CHECK(cublasSetStream(handle, stream));
+    cublasPointerMode_t old_pointer_mode = CUBLAS_POINTER_MODE_HOST;
+    CUBLAS_CHECK(cublasGetPointerMode(handle, &old_pointer_mode));
+    const cublasPointerMode_t target_pointer_mode = use_fp16
+        ? CUBLAS_POINTER_MODE_DEVICE : CUBLAS_POINTER_MODE_HOST;
+    if (old_pointer_mode != target_pointer_mode) {
+        CUBLAS_CHECK(cublasSetPointerMode(handle, target_pointer_mode));
+    }
 
     const int64_t grad_nb0 = grad->nb[0] / sizeof(float);
     const int64_t grad_nb1 = grad->nb[1] / sizeof(float);
@@ -775,27 +862,30 @@ void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if (use_fp16) {
         mul_mat_id_back_compute<half>(
             as, expert_tiles, offsets_host, pairs.ptr, grad_ptr, dst_ptr,
-            input_dim, output_dim, n_used, n_slots, weight_chunk_capacity,
+            input_dim, output_dim, weight_chunk_capacity,
             grad_nb0, grad_nb1, grad_nb2, dst_nb1, dst_nb2,
             to_fp16, to_fp32, weights_f16.ptr, weights_f32.ptr,
             gathered_f16.ptr, input_gradient.ptr, grad_scales.ptr, grad_scales.ptr + 1,
-            CUDA_R_16F, handle, stream);
+            CUDA_R_16F, handle, stream, n_used_fdv, n_slots_fdv);
     } else if (use_bf16) {
         mul_mat_id_back_compute<nv_bfloat16>(
             as, expert_tiles, offsets_host, pairs.ptr, grad_ptr, dst_ptr,
-            input_dim, output_dim, n_used, n_slots, weight_chunk_capacity,
+            input_dim, output_dim, weight_chunk_capacity,
             grad_nb0, grad_nb1, grad_nb2, dst_nb1, dst_nb2,
             to_bf16, to_fp32, weights_bf16.ptr, weights_f32.ptr,
             gathered_bf16.ptr, input_gradient.ptr, nullptr, nullptr,
-            CUDA_R_16BF, handle, stream);
+            CUDA_R_16BF, handle, stream, n_used_fdv, n_slots_fdv);
     } else {
         mul_mat_id_back_compute<float>(
             as, expert_tiles, offsets_host, pairs.ptr, grad_ptr, dst_ptr,
-            input_dim, output_dim, n_used, n_slots, weight_chunk_capacity,
+            input_dim, output_dim, weight_chunk_capacity,
             grad_nb0, grad_nb1, grad_nb2, dst_nb1, dst_nb2,
             to_fp32, to_fp32, weights_f32.ptr, weights_f32.ptr,
             gathered.ptr, input_gradient.ptr, nullptr, nullptr,
-            CUDA_R_32F, handle, stream);
+            CUDA_R_32F, handle, stream, n_used_fdv, n_slots_fdv);
+    }
+    if (old_pointer_mode != target_pointer_mode) {
+        CUBLAS_CHECK(cublasSetPointerMode(handle, old_pointer_mode));
     }
 }
 
