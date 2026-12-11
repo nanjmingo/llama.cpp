@@ -68,49 +68,91 @@ void ggml_cuda_op_acc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 }
 
 // Handle non-contiguous src1 tensors with strided source accesses.
+template<bool use_fast_div>
 static __global__ void acc_f32_strided(const float * x, const float * y, float * dst, const int64_t ne,
         const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t ne13,
         const int64_t nb11, const int64_t nb12, const int64_t nb13,
-        const int64_t s11, const int64_t s12, const int64_t s13, const int64_t offset) {
+        const int64_t s11, const int64_t s12, const int64_t s13, const int64_t offset,
+        const uint3 fast_s13, const uint3 fast_s12, const uint3 fast_s11) {
     const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
 
     if (i >= ne) {
         return;
     }
 
-    int64_t src1_idx = i - offset;
-
-    int64_t tmp = src1_idx;
-    const int64_t i13 = tmp / s13;
-    tmp -= i13 * s13;
-    const int64_t i12 = tmp / s12;
-    tmp -= i12 * s12;
-    const int64_t i11 = tmp / s11;
-    tmp -= i11 * s11;
-    const int64_t i10 = tmp;
-
+    const int64_t src1_idx = i - offset;
     float val = x[i];
-    if (src1_idx >= 0 && i10 < ne10 && i11 < ne11 && i12 < ne12 && i13 < ne13) {
-        val += y[i10 + i11*nb11 + i12*nb12 + i13*nb13];
+
+    if (src1_idx >= 0) {
+        int64_t i13;
+        int64_t i12;
+        int64_t i11;
+        int64_t i10;
+
+        if constexpr (use_fast_div) {
+            const uint2 d13 = fast_div_modulo((uint32_t) src1_idx, fast_s13);
+            const uint2 d12 = fast_div_modulo(d13.y, fast_s12);
+            const uint2 d11 = fast_div_modulo(d12.y, fast_s11);
+
+            i13 = d13.x;
+            i12 = d12.x;
+            i11 = d11.x;
+            i10 = d11.y;
+        } else {
+            int64_t tmp = src1_idx;
+            i13 = tmp / s13;
+            tmp -= i13 * s13;
+            i12 = tmp / s12;
+            tmp -= i12 * s12;
+            i11 = tmp / s11;
+            tmp -= i11 * s11;
+            i10 = tmp;
+        }
+
+        if (i10 < ne10 && i11 < ne11 && i12 < ne12 && i13 < ne13) {
+            val += y[i10 + i11*nb11 + i12*nb12 + i13*nb13];
+        }
     }
+
     dst[i] = val;
 }
 
 // Scatter-add is used for in-place updates and for the out-of-place fallback.
+template<bool use_fast_div>
 static __global__ void acc_f32_strided_scatter(const float * y, float * dst, const int64_t n_elements,
         const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t ne13,
         const int64_t nb11, const int64_t nb12, const int64_t nb13,
-        const int64_t s1, const int64_t s2, const int64_t s3, const int64_t offset) {
+        const int64_t s1, const int64_t s2, const int64_t s3, const int64_t offset,
+        const uint3 fast_ne10, const uint3 fast_ne11, const uint3 fast_ne12) {
     const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
 
     if (i >= n_elements) {
         return;
     }
 
-    const int64_t i10 = i % ne10;
-    const int64_t i11 = (i / ne10) % ne11;
-    const int64_t i12 = (i / (ne10*ne11)) % ne12;
-    const int64_t i13 = i / (ne10*ne11*ne12);
+    int64_t i10;
+    int64_t i11;
+    int64_t i12;
+    int64_t i13;
+
+    if constexpr (use_fast_div) {
+        const uint2 d10 = fast_ne10.z > (1u << 31)
+            ? make_uint2(0, (uint32_t) i) : fast_div_modulo((uint32_t) i, fast_ne10);
+        const uint2 d11 = fast_ne11.z > (1u << 31)
+            ? make_uint2(0, d10.x) : fast_div_modulo(d10.x, fast_ne11);
+        const uint2 d12 = fast_ne12.z > (1u << 31)
+            ? make_uint2(0, d11.x) : fast_div_modulo(d11.x, fast_ne12);
+
+        i10 = d10.y;
+        i11 = d11.y;
+        i12 = d12.y;
+        i13 = d12.x;
+    } else {
+        i10 = i % ne10;
+        i11 = (i / ne10) % ne11;
+        i12 = (i / (ne10*ne11)) % ne12;
+        i13 = i / (ne10*ne11*ne12);
+    }
 
     dst[offset + i10 + i11*s1 + i12*s2 + i13*s3] +=
         y[i10 + i11*nb11 + i12*nb12 + i13*nb13];
@@ -148,9 +190,24 @@ static void acc_f32_strided_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
 
         const int num_blocks = (n1 + CUDA_ACC_BLOCK_SIZE - 1) / CUDA_ACC_BLOCK_SIZE;
-        acc_f32_strided_scatter<<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(src1_d, dst_d, n1,
-            src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
-            nb11, nb12, nb13, s1, s2, s3, offset);
+        if (n1 <= std::numeric_limits<uint32_t>::max()) {
+            // For a dimension > 2^31, n1 <= UINT32_MAX guarantees that its input is
+            // smaller than the divisor, so q = 0 and r = input.
+            const uint3 fast_ne10 = src1->ne[0] > (int64_t{1} << 31)
+                ? make_uint3(0, 0, (uint32_t) src1->ne[0]) : init_fastdiv_values(src1->ne[0]);
+            const uint3 fast_ne11 = src1->ne[1] > (int64_t{1} << 31)
+                ? make_uint3(0, 0, (uint32_t) src1->ne[1]) : init_fastdiv_values(src1->ne[1]);
+            const uint3 fast_ne12 = src1->ne[2] > (int64_t{1} << 31)
+                ? make_uint3(0, 0, (uint32_t) src1->ne[2]) : init_fastdiv_values(src1->ne[2]);
+            acc_f32_strided_scatter<true><<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(src1_d, dst_d, n1,
+                src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                nb11, nb12, nb13, s1, s2, s3, offset, fast_ne10, fast_ne11, fast_ne12);
+        } else {
+            const uint3 unused_fastdiv = make_uint3(0, 0, 0);
+            acc_f32_strided_scatter<false><<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(src1_d, dst_d, n1,
+                src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                nb11, nb12, nb13, s1, s2, s3, offset, unused_fastdiv, unused_fastdiv, unused_fastdiv);
+        }
         return;
     }
 
@@ -168,9 +225,20 @@ static void acc_f32_strided_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
 
         const int num_blocks = (n_elements + CUDA_ACC_BLOCK_SIZE - 1) / CUDA_ACC_BLOCK_SIZE;
-        acc_f32_strided<<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(src0_d, src1_d, dst_d, n_elements,
-            src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
-            nb11, nb12, nb13, s1, s2, s3, offset);
+        if (n_elements <= std::numeric_limits<uint32_t>::max()) {
+            GGML_ASSERT(s1 > 0 && s2 > 0 && s3 > 0);
+            const uint3 fast_s3 = init_fastdiv_values(s3);
+            const uint3 fast_s2 = init_fastdiv_values(s2);
+            const uint3 fast_s1 = init_fastdiv_values(s1);
+            acc_f32_strided<true><<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(src0_d, src1_d, dst_d, n_elements,
+                src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                nb11, nb12, nb13, s1, s2, s3, offset, fast_s3, fast_s2, fast_s1);
+        } else {
+            const uint3 unused_fastdiv = make_uint3(0, 0, 0);
+            acc_f32_strided<false><<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(src0_d, src1_d, dst_d, n_elements,
+                src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                nb11, nb12, nb13, s1, s2, s3, offset, unused_fastdiv, unused_fastdiv, unused_fastdiv);
+        }
     } else {
         CUDA_CHECK(cudaMemcpyAsync(dst_d, src0_d, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, stream));
 
@@ -179,8 +247,23 @@ static void acc_f32_strided_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
 
         const int num_blocks = (n1 + CUDA_ACC_BLOCK_SIZE - 1) / CUDA_ACC_BLOCK_SIZE;
-        acc_f32_strided_scatter<<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(src1_d, dst_d, n1,
-            src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
-            nb11, nb12, nb13, s1, s2, s3, offset);
+        if (n1 <= std::numeric_limits<uint32_t>::max()) {
+            // For a dimension > 2^31, n1 <= UINT32_MAX guarantees that its input is
+            // smaller than the divisor, so q = 0 and r = input.
+            const uint3 fast_ne10 = src1->ne[0] > (int64_t{1} << 31)
+                ? make_uint3(0, 0, (uint32_t) src1->ne[0]) : init_fastdiv_values(src1->ne[0]);
+            const uint3 fast_ne11 = src1->ne[1] > (int64_t{1} << 31)
+                ? make_uint3(0, 0, (uint32_t) src1->ne[1]) : init_fastdiv_values(src1->ne[1]);
+            const uint3 fast_ne12 = src1->ne[2] > (int64_t{1} << 31)
+                ? make_uint3(0, 0, (uint32_t) src1->ne[2]) : init_fastdiv_values(src1->ne[2]);
+            acc_f32_strided_scatter<true><<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(src1_d, dst_d, n1,
+                src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                nb11, nb12, nb13, s1, s2, s3, offset, fast_ne10, fast_ne11, fast_ne12);
+        } else {
+            const uint3 unused_fastdiv = make_uint3(0, 0, 0);
+            acc_f32_strided_scatter<false><<<num_blocks, CUDA_ACC_BLOCK_SIZE, 0, stream>>>(src1_d, dst_d, n1,
+                src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                nb11, nb12, nb13, s1, s2, s3, offset, unused_fastdiv, unused_fastdiv, unused_fastdiv);
+        }
     }
 }
