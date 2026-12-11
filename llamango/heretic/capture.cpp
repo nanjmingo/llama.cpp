@@ -138,20 +138,26 @@ bool heretic_capture_directions(
             directions[layer][i] = (float) (bad_mean - good[i]);
             good_norm2 += (double) good[i] * good[i];
         }
-        if (orthogonalize_good && good_norm2 > 1e-20) {
-            const double good_norm = std::sqrt(good_norm2);
+        // Match torch.nn.functional.normalize(..., eps=1e-12) before projection.
+        double direction_norm2 = 0.0;
+        for (float value : directions[layer]) direction_norm2 += (double) value * value;
+        const double direction_denominator = std::max(std::sqrt(direction_norm2), 1e-12);
+        for (float & value : directions[layer]) value = (float) (value / direction_denominator);
+
+        if (orthogonalize_good) {
+            const double good_denominator = std::max(std::sqrt(good_norm2), 1e-12);
             double projection = 0.0;
-            for (int32_t i = 0; i < capture.n_embd; ++i) projection += directions[layer][i] * (good[i] / good_norm);
-            for (int32_t i = 0; i < capture.n_embd; ++i) directions[layer][i] -= (float) (projection * good[i] / good_norm);
+            for (int32_t i = 0; i < capture.n_embd; ++i) {
+                projection += directions[layer][i] * (good[i] / good_denominator);
+            }
+            for (int32_t i = 0; i < capture.n_embd; ++i) {
+                directions[layer][i] -= (float) (projection * good[i] / good_denominator);
+            }
+            double projected_norm2 = 0.0;
+            for (float value : directions[layer]) projected_norm2 += (double) value * value;
+            const double projected_denominator = std::max(std::sqrt(projected_norm2), 1e-12);
+            for (float & value : directions[layer]) value = (float) (value / projected_denominator);
         }
-        double norm2 = 0.0;
-        for (float value : directions[layer]) norm2 += (double) value * value;
-        const double norm = std::sqrt(norm2);
-        if (!(norm > 1e-12) || !std::isfinite(norm)) {
-            error = "residual direction is degenerate for layer " + std::to_string(layer);
-            return false;
-        }
-        for (float & value : directions[layer]) value = (float) (value / norm);
     }
     return true;
 }

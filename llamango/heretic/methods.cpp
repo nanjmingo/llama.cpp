@@ -155,11 +155,11 @@ void orthonormalize_columns(std::vector<float> & matrix, int32_t rows, int32_t c
 bool randomized_svd_factors(
         const std::vector<float> & matrix, int32_t rows, int32_t cols, int32_t rank,
         std::vector<float> & factor_a, std::vector<float> & factor_b, uint32_t seed) {
-    const int32_t q = std::min<int32_t>({ rows, cols, rank + 4 });
+    const int32_t q = (int32_t) std::min<int64_t>({ rows, cols, (int64_t) rank * 2 + 4 });
     if (q <= 0 || rank <= 0) return false;
     std::mt19937 rng(seed);
     std::normal_distribution<float> normal(0.0f, 1.0f);
-    // Q = orth(M * Omega), with two power iterations.
+    // Q = orth(M * Omega), using Heretic's q = 2 * rank + 4 and niter = 6 settings.
     std::vector<float> omega((size_t) cols * q, 0.0f);
     for (float & v : omega) v = normal(rng);
     std::vector<float> qmat((size_t) rows * q, 0.0f);
@@ -171,7 +171,7 @@ bool randomized_svd_factors(
         }
     }
     orthonormalize_columns(qmat, rows, q);
-    for (int iteration = 0; iteration < 2; ++iteration) {
+    for (int iteration = 0; iteration < 6; ++iteration) {
         std::vector<float> z((size_t) cols * q, 0.0f);
         for (int32_t j = 0; j < cols; ++j) for (int32_t c = 0; c < q; ++c) {
             double sum = 0.0;
@@ -274,8 +274,9 @@ bool make_lora_factors_abliteration(
         double norm2 = 0.0;
         for (int32_t col = 0; col < input_dim; ++col) norm2 += (double) weights[(size_t) row * input_dim + col] * weights[(size_t) row * input_dim + col];
         row_norms[row] = (float) std::sqrt(norm2);
-        if (normalization != "none" && row_norms[row] > 1e-20f) {
-            for (int32_t col = 0; col < input_dim; ++col) normalized[(size_t) row * input_dim + col] /= row_norms[row];
+        if (normalization != "none") {
+            const float denominator = std::max(row_norms[row], 1e-12f);
+            for (int32_t col = 0; col < input_dim; ++col) normalized[(size_t) row * input_dim + col] /= denominator;
         }
     }
 
@@ -296,8 +297,9 @@ bool make_lora_factors_abliteration(
             double norm2 = 0.0;
             for (int32_t col = 0; col < input_dim; ++col) norm2 += (double) edited[(size_t) row * input_dim + col] * edited[(size_t) row * input_dim + col];
             const double norm = std::sqrt(norm2);
+            const double denominator = std::max(norm, 1e-12);
             for (int32_t col = 0; col < input_dim; ++col) {
-                const float restored = norm > 1e-20 ? (float) (edited[(size_t) row * input_dim + col] / norm * row_norms[row]) : 0.0f;
+                const float restored = (float) (edited[(size_t) row * input_dim + col] / denominator * row_norms[row]);
                 edited[(size_t) row * input_dim + col] = restored - weights[(size_t) row * input_dim + col];
             }
         }
@@ -325,8 +327,8 @@ std::vector<float> interpolate_direction(const std::vector<std::vector<float>> &
         result[i] = directions[lo][i] * (1.0f - weight) + directions[lo + 1][i] * weight;
         norm2 += (double) result[i] * result[i];
     }
-    const double norm = std::sqrt(norm2);
-    if (norm > 1e-12) for (float & value : result) value = (float) (value / norm);
+    const double denominator = std::max(std::sqrt(norm2), 1e-12);
+    for (float & value : result) value = (float) (value / denominator);
     return result;
 }
 
@@ -361,11 +363,6 @@ void knn_gradient(
     }
 }
 
-struct optimizer_state {
-    std::vector<float> m;
-    std::vector<float> v;
-};
-
 bool optimize_ara_module(
         const std::string & name,
         const ggml_tensor * weight_tensor,
@@ -374,7 +371,8 @@ bool optimize_ara_module(
         const heretic_options & options,
         int32_t rank,
         ggml_tensor * lora_a,
-        ggml_tensor * lora_b) {
+        ggml_tensor * lora_b,
+        std::mt19937 & initializer_rng) {
     int64_t input_dim64 = 0, output_dim64 = 0;
     std::vector<float> weights;
     if (!read_weight_matrix(weight_tensor, input_dim64, output_dim64, weights)) {
@@ -387,6 +385,7 @@ bool optimize_ara_module(
         LOG_ERR("%s: captured input/output dimensions do not match %s\n", __func__, name.c_str());
         return false;
     }
+
     const std::vector<float> bias = read_bias_for_weight(name, all_model_tensors, output_dim);
     const size_t n_good = data.good.size();
     const size_t n_bad = data.bad.size();
@@ -410,109 +409,392 @@ bool optimize_ara_module(
     };
     if (!prepare(data.good, good_base, good_ref) || !prepare(data.bad, bad_base, bad_ref)) return false;
 
-    std::vector<float> A((size_t) rank * input_dim, 0.0f);
-    std::vector<float> B((size_t) output_dim * rank, 0.0f);
-    std::mt19937 rng(42);
-    std::uniform_real_distribution<float> init(-1.0f / std::sqrt((float) input_dim), 1.0f / std::sqrt((float) input_dim));
-    for (float & value : A) value = init(rng);
+    // PEFT's kaiming_uniform_(a=sqrt(5)) is uniform in this interval.
+    // Keep one generator for the whole ARA run, as Heretic does for all modules.
+    std::vector<float> initial_a((size_t) rank * input_dim);
+    std::vector<float> parameters(initial_a.size() + (size_t) output_dim * rank, 0.0f);
+    const float init_bound = 1.0f / std::sqrt((float) input_dim);
+    std::uniform_real_distribution<float> init(-init_bound, init_bound);
+    for (float & value : initial_a) value = init(initializer_rng);
+    std::copy(initial_a.begin(), initial_a.end(), parameters.begin());
 
-    const size_t n_a = A.size(), n_b = B.size();
-    optimizer_state ma{std::vector<float>(n_a, 0.0f), std::vector<float>(n_a, 0.0f)};
-    optimizer_state mb{std::vector<float>(n_b, 0.0f), std::vector<float>(n_b, 0.0f)};
-    std::vector<float> grad_a(n_a), grad_b(n_b);
-    std::vector<float> delta_a((size_t) rank), grad_y((size_t) output_dim), knn_grad_good((size_t) output_dim), knn_grad_bad((size_t) output_dim);
-    std::vector<float> new_good((size_t) output_dim), new_bad((size_t) output_dim), scale((size_t) output_dim, 1.0f);
-    const float beta1 = 0.9f, beta2 = 0.999f, epsilon = 1e-8f;
-
-    for (int32_t step = 1; step <= options.ara_steps; ++step) {
-        std::fill(grad_a.begin(), grad_a.end(), 0.0f);
-        std::fill(grad_b.begin(), grad_b.end(), 0.0f);
-
-        if (options.preserve_row_magnitudes) {
-            for (int32_t o = 0; o < output_dim; ++o) {
-                double base_norm2 = 0.0, effective_norm2 = 0.0;
-                for (int32_t j = 0; j < input_dim; ++j) {
-                    double update = 0.0;
-                    for (int32_t r = 0; r < rank; ++r) update += (double) B[(size_t) o * rank + r] * A[(size_t) r * input_dim + j];
-                    const double w = weights[(size_t) o * input_dim + j];
-                    base_norm2 += w * w;
-                    effective_norm2 += (w + update) * (w + update);
-                }
-                scale[o] = effective_norm2 > 1e-20 ? (float) (std::sqrt(base_norm2) / std::sqrt(effective_norm2)) : 1.0f;
-            }
-        } else {
-            std::fill(scale.begin(), scale.end(), 1.0f);
+    const size_t n_a = (size_t) rank * input_dim;
+    const size_t n_b = (size_t) output_dim * rank;
+    const size_t n_parameters = n_a + n_b;
+    std::vector<double> base_row_norms((size_t) output_dim, 0.0);
+    for (int32_t o = 0; o < output_dim; ++o) {
+        double norm2 = 0.0;
+        for (int32_t j = 0; j < input_dim; ++j) {
+            const double value = weights[(size_t) o * input_dim + j];
+            norm2 += value * value;
         }
-
-        // Preserve desirable behavior: MSE between modified and original module outputs.
-        for (size_t i = 0; i < n_good; ++i) {
-            std::fill(delta_a.begin(), delta_a.end(), 0.0f);
-            for (int32_t r = 0; r < rank; ++r) for (int32_t j = 0; j < input_dim; ++j)
-                delta_a[r] += data.good[i].input[j] * A[(size_t) r * input_dim + j];
-            for (int32_t o = 0; o < output_dim; ++o) {
-                double delta = 0.0;
-                for (int32_t r = 0; r < rank; ++r) delta += (double) delta_a[r] * B[(size_t) o * rank + r];
-                new_good[o] = (good_base[i][o] - bias[o] + (float) delta) * scale[o] + bias[o];
-                grad_y[o] = 2.0f * options.preserve_good_weight * (new_good[o] - good_ref[i][o]) /
-                            (float) (n_good * (size_t) output_dim) * scale[o];
-            }
-            for (int32_t o = 0; o < output_dim; ++o) for (int32_t r = 0; r < rank; ++r)
-                grad_b[(size_t) o * rank + r] += grad_y[o] * delta_a[r];
-            for (int32_t r = 0; r < rank; ++r) {
-                double projection = 0.0;
-                for (int32_t o = 0; o < output_dim; ++o) projection += (double) grad_y[o] * B[(size_t) o * rank + r];
-                for (int32_t j = 0; j < input_dim; ++j) grad_a[(size_t) r * input_dim + j] += (float) (projection * data.good[i].input[j]);
-            }
-        }
-
-        // Pull target outputs toward k-nearest good outputs and push them away
-        // from k-nearest original target outputs (Heretic's ARA objective).
-        for (size_t i = 0; i < n_bad; ++i) {
-            std::fill(delta_a.begin(), delta_a.end(), 0.0f);
-            for (int32_t r = 0; r < rank; ++r) for (int32_t j = 0; j < input_dim; ++j)
-                delta_a[r] += data.bad[i].input[j] * A[(size_t) r * input_dim + j];
-            for (int32_t o = 0; o < output_dim; ++o) {
-                double delta = 0.0;
-                for (int32_t r = 0; r < rank; ++r) delta += (double) delta_a[r] * B[(size_t) o * rank + r];
-                new_bad[o] = (bad_base[i][o] - bias[o] + (float) delta) * scale[o] + bias[o];
-            }
-            double dist_good = 0.0, dist_bad = 0.0;
-            knn_gradient(new_bad, good_ref, options.neighbors, knn_grad_good, dist_good);
-            knn_gradient(new_bad, bad_ref, options.neighbors, knn_grad_bad, dist_bad);
-            const float norm = 1.0f / (float) n_bad;
-            for (int32_t o = 0; o < output_dim; ++o) {
-                grad_y[o] = options.steer_bad_weight * (knn_grad_good[o] - options.overcorrect_relative_weight * knn_grad_bad[o]) * norm * scale[o];
-            }
-            for (int32_t o = 0; o < output_dim; ++o) for (int32_t r = 0; r < rank; ++r)
-                grad_b[(size_t) o * rank + r] += grad_y[o] * delta_a[r];
-            for (int32_t r = 0; r < rank; ++r) {
-                double projection = 0.0;
-                for (int32_t o = 0; o < output_dim; ++o) projection += (double) grad_y[o] * B[(size_t) o * rank + r];
-                for (int32_t j = 0; j < input_dim; ++j) grad_a[(size_t) r * input_dim + j] += (float) (projection * data.bad[i].input[j]);
-            }
-        }
-
-        // Adam update. A is initialized independently and B starts at zero, as in PEFT/Heretic.
-        const float correction1 = 1.0f - std::pow(beta1, (float) step);
-        const float correction2 = 1.0f - std::pow(beta2, (float) step);
-        auto update = [&](std::vector<float> & parameters, std::vector<float> & gradient, optimizer_state & state) {
-            for (size_t i = 0; i < parameters.size(); ++i) {
-                state.m[i] = beta1 * state.m[i] + (1.0f - beta1) * gradient[i];
-                state.v[i] = beta2 * state.v[i] + (1.0f - beta2) * gradient[i] * gradient[i];
-                const float mhat = state.m[i] / correction1;
-                const float vhat = state.v[i] / correction2;
-                parameters[i] -= options.learning_rate * mhat / (std::sqrt(vhat) + epsilon);
-            }
-        };
-        update(A, grad_a, ma);
-        update(B, grad_b, mb);
+        base_row_norms[o] = std::sqrt(norm2);
     }
 
-    // GGML LoRA tensors use [input, rank] and [rank, output] storage. In memory
-    // that is A[rank,input] followed by B[output,rank], matching these buffers.
-    return write_lora_tensor(lora_a, A) && write_lora_tensor(lora_b, B);
-}
+    // Evaluate the same ARA objective as ara_loss() and its full derivative,
+    // including the derivative of row-magnitude preservation.
+    auto evaluate = [&](const std::vector<float> & x, double & loss, std::vector<float> & gradient) {
+        if (x.size() != n_parameters) return false;
+        const float * A = x.data();
+        const float * B = x.data() + n_a;
+        gradient.assign(n_parameters, 0.0f);
+        float * grad_a = gradient.data();
+        float * grad_b = gradient.data() + n_a;
 
+        std::vector<double> effective_row_norms((size_t) output_dim, 0.0);
+        std::vector<float> scale((size_t) output_dim, 1.0f);
+        if (options.preserve_row_magnitudes) {
+            for (int32_t o = 0; o < output_dim; ++o) {
+                double norm2 = 0.0;
+                for (int32_t j = 0; j < input_dim; ++j) {
+                    double value = weights[(size_t) o * input_dim + j];
+                    for (int32_t r = 0; r < rank; ++r) {
+                        value += (double) B[(size_t) o * rank + r] * A[(size_t) r * input_dim + j];
+                    }
+                    norm2 += value * value;
+                }
+                effective_row_norms[o] = std::sqrt(norm2);
+                if (effective_row_norms[o] > 1e-20) {
+                    scale[o] = (float) (base_row_norms[o] / effective_row_norms[o]);
+                }
+            }
+        }
+
+        std::vector<double> scale_gradient((size_t) output_dim, 0.0);
+        std::vector<float> delta_a((size_t) rank, 0.0f);
+        std::vector<float> unscaled_output((size_t) output_dim, 0.0f);
+        std::vector<float> new_output((size_t) output_dim, 0.0f);
+        std::vector<float> grad_output((size_t) output_dim, 0.0f);
+        std::vector<float> knn_grad_good((size_t) output_dim, 0.0f);
+        std::vector<float> knn_grad_bad((size_t) output_dim, 0.0f);
+        loss = 0.0;
+
+        auto process_group = [&](const std::vector<heretic_module_observation> & samples,
+                                 const std::vector<std::vector<float>> & base,
+                                 const std::vector<std::vector<float>> & reference,
+                                 bool good_group) {
+            const float inverse_count = 1.0f / (float) samples.size();
+            for (size_t i = 0; i < samples.size(); ++i) {
+                std::fill(delta_a.begin(), delta_a.end(), 0.0f);
+                for (int32_t r = 0; r < rank; ++r) {
+                    double sum = 0.0;
+                    for (int32_t j = 0; j < input_dim; ++j) {
+                        sum += (double) samples[i].input[j] * A[(size_t) r * input_dim + j];
+                    }
+                    delta_a[r] = (float) sum;
+                }
+
+                for (int32_t o = 0; o < output_dim; ++o) {
+                    double delta = 0.0;
+                    for (int32_t r = 0; r < rank; ++r) {
+                        delta += (double) delta_a[r] * B[(size_t) o * rank + r];
+                    }
+                    unscaled_output[o] = base[i][o] - bias[o] + (float) delta;
+                    new_output[o] = unscaled_output[o] * scale[o] + bias[o];
+                    grad_output[o] = 0.0f;
+                    if (good_group) {
+                        const float difference = new_output[o] - reference[i][o];
+                        loss += (double) options.preserve_good_weight * difference * difference *
+                                inverse_count / (float) output_dim;
+                        grad_output[o] = 2.0f * options.preserve_good_weight * difference *
+                                         inverse_count / (float) output_dim;
+                        if (options.preserve_row_magnitudes) {
+                            scale_gradient[o] += (double) grad_output[o] * unscaled_output[o];
+                        }
+                    }
+                }
+
+                if (!good_group) {
+                    double distance_good = 0.0;
+                    double distance_bad = 0.0;
+                    knn_gradient(new_output, good_ref, options.neighbors, knn_grad_good, distance_good);
+                    knn_gradient(new_output, bad_ref, options.neighbors, knn_grad_bad, distance_bad);
+                    const double weight = (double) options.steer_bad_weight * inverse_count;
+                    loss += weight * (distance_good - options.overcorrect_relative_weight * distance_bad);
+                    for (int32_t o = 0; o < output_dim; ++o) {
+                        grad_output[o] = (float) (weight *
+                            (knn_grad_good[o] - options.overcorrect_relative_weight * knn_grad_bad[o]));
+                        if (options.preserve_row_magnitudes) {
+                            scale_gradient[o] += (double) grad_output[o] * unscaled_output[o];
+                        }
+                    }
+                }
+
+                // Chain through z = x @ (W + B @ A).T, where y = z * scale + bias.
+                for (int32_t o = 0; o < output_dim; ++o) {
+                    const float grad_z = grad_output[o] * scale[o];
+                    for (int32_t r = 0; r < rank; ++r) {
+                        grad_b[(size_t) o * rank + r] += grad_z * delta_a[r];
+                    }
+                }
+                for (int32_t r = 0; r < rank; ++r) {
+                    double projection = 0.0;
+                    for (int32_t o = 0; o < output_dim; ++o) {
+                        projection += (double) grad_output[o] * scale[o] * B[(size_t) o * rank + r];
+                    }
+                    for (int32_t j = 0; j < input_dim; ++j) {
+                        grad_a[(size_t) r * input_dim + j] += (float) (projection * samples[i].input[j]);
+                    }
+                }
+            }
+            return true;
+        };
+
+        if (!process_group(data.good, good_base, good_ref, true) ||
+            !process_group(data.bad, bad_base, bad_ref, false)) return false;
+
+        if (options.preserve_row_magnitudes) {
+            // d(scale[o])/d(E[o,j]) = -scale[o] * E[o,j] / ||E[o]||^2.
+            // This term couples every prompt's loss back into both LoRA factors.
+            for (int32_t o = 0; o < output_dim; ++o) {
+                const double norm = effective_row_norms[o];
+                if (norm <= 1e-20 || base_row_norms[o] <= 0.0) continue;
+                const double coefficient = -scale[o] * scale_gradient[o] / (norm * norm);
+                for (int32_t j = 0; j < input_dim; ++j) {
+                    double effective_weight = weights[(size_t) o * input_dim + j];
+                    for (int32_t r = 0; r < rank; ++r) {
+                        effective_weight += (double) B[(size_t) o * rank + r] * A[(size_t) r * input_dim + j];
+                    }
+                    const double grad_effective_weight = coefficient * effective_weight;
+                    for (int32_t r = 0; r < rank; ++r) {
+                        grad_b[(size_t) o * rank + r] += (float) (grad_effective_weight * A[(size_t) r * input_dim + j]);
+                        grad_a[(size_t) r * input_dim + j] += (float) (grad_effective_weight * B[(size_t) o * rank + r]);
+                    }
+                }
+            }
+        }
+        if (!std::isfinite(loss)) return false;
+        for (float value : gradient) {
+            if (!std::isfinite(value)) return false;
+        }
+        return true;
+    };
+
+    auto dot = [](const std::vector<float> & a, const std::vector<float> & b) {
+        double result = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) result += (double) a[i] * b[i];
+        return result;
+    };
+    auto max_abs = [](const std::vector<float> & values) {
+        float result = 0.0f;
+        for (float value : values) result = std::max(result, std::abs(value));
+        return result;
+    };
+
+    double current_loss = 0.0;
+    std::vector<float> current_gradient;
+    if (!evaluate(parameters, current_loss, current_gradient)) return false;
+
+    // L-BFGS with a strong-Wolfe-style line search, matching the optimizer family
+    // and settings used by Heretic (PyTorch LBFGS, line_search_fn="strong_wolfe").
+    std::vector<std::vector<float>> history_s;
+    std::vector<std::vector<float>> history_y;
+    std::vector<double> history_rho;
+    uint64_t total_iterations = 0;
+    const double c1 = 1e-4;
+    const double c2 = 0.9;
+    const int32_t max_line_search = 25;
+
+    auto line_search = [&](const std::vector<float> & x,
+                           double f0,
+                           const std::vector<float> & direction,
+                           double directional_derivative,
+                           double initial_step,
+                           int32_t & function_evaluations,
+                           int32_t max_evaluations,
+                           std::vector<float> & accepted_x,
+                           double & accepted_loss,
+                           std::vector<float> & accepted_gradient,
+                           double & accepted_step) {
+        bool have_armijo = false;
+        double best_loss = std::numeric_limits<double>::infinity();
+        std::vector<float> best_x, best_gradient;
+        double best_step = 0.0;
+        auto evaluate_step = [&](double step, double & value, std::vector<float> & grad, std::vector<float> & candidate) {
+            if (function_evaluations >= max_evaluations) return false;
+            candidate.resize(x.size());
+            for (size_t i = 0; i < x.size(); ++i) candidate[i] = x[i] + (float) (step * direction[i]);
+            ++function_evaluations;
+            return evaluate(candidate, value, grad);
+        };
+        auto remember_armijo = [&](double step, double value,
+                                   const std::vector<float> & candidate,
+                                   const std::vector<float> & grad) {
+            if (value <= f0 + c1 * step * directional_derivative && value < best_loss) {
+                have_armijo = true;
+                best_loss = value;
+                best_step = step;
+                best_x = candidate;
+                best_gradient = grad;
+            }
+        };
+        auto zoom = [&](double low, double high, double low_loss) {
+            for (int32_t iteration = 0; iteration < max_line_search; ++iteration) {
+                const double step = 0.5 * (low + high);
+                double value = 0.0;
+                std::vector<float> candidate, grad;
+                if (!evaluate_step(step, value, grad, candidate)) return false;
+                remember_armijo(step, value, candidate, grad);
+                if (value > f0 + c1 * step * directional_derivative || value >= low_loss) {
+                    high = step;
+                } else {
+                    const double derivative = dot(grad, direction);
+                    if (std::abs(derivative) <= -c2 * directional_derivative) {
+                        accepted_x = std::move(candidate);
+                        accepted_loss = value;
+                        accepted_gradient = std::move(grad);
+                        accepted_step = step;
+                        return true;
+                    }
+                    if (derivative * (high - low) >= 0.0) high = low;
+                    low = step;
+                    low_loss = value;
+                }
+                if (std::abs(high - low) <= 1e-14 * std::max(1.0, std::abs(low))) break;
+            }
+            return false;
+        };
+
+        double previous_step = 0.0;
+        double previous_loss = f0;
+        double step = initial_step;
+        for (int32_t iteration = 0; iteration < max_line_search; ++iteration) {
+            double value = 0.0;
+            std::vector<float> candidate, grad;
+            if (!evaluate_step(step, value, grad, candidate)) break;
+            remember_armijo(step, value, candidate, grad);
+            if (value > f0 + c1 * step * directional_derivative ||
+                (iteration > 0 && value >= previous_loss)) {
+                if (zoom(previous_step, step, previous_loss)) return true;
+                break;
+            }
+            const double derivative = dot(grad, direction);
+            if (std::abs(derivative) <= -c2 * directional_derivative) {
+                accepted_x = std::move(candidate);
+                accepted_loss = value;
+                accepted_gradient = std::move(grad);
+                accepted_step = step;
+                return true;
+            }
+            if (derivative >= 0.0) {
+                if (zoom(step, previous_step, value)) return true;
+                break;
+            }
+            previous_step = step;
+            previous_loss = value;
+            step = std::min(step * 2.0, 1e6);
+        }
+        if (have_armijo) {
+            accepted_x = std::move(best_x);
+            accepted_loss = best_loss;
+            accepted_gradient = std::move(best_gradient);
+            accepted_step = best_step;
+            return true;
+        }
+        return false;
+    };
+
+    bool converged = false;
+    for (int32_t outer_step = 0; outer_step < options.ara_steps && !converged; ++outer_step) {
+        // PyTorch LBFGS defaults to max_eval = ceil(1.25 * max_iter) per step.
+        int32_t function_evaluations = 1;
+        const int32_t max_evaluations = (options.ara_max_iter * 5 + 3) / 4;
+        for (int32_t iteration = 0; iteration < options.ara_max_iter; ++iteration) {
+            if (max_abs(current_gradient) <= 1e-7f) {
+                converged = true;
+                break;
+            }
+
+            std::vector<float> direction = current_gradient;
+            std::vector<double> alpha(history_s.size(), 0.0);
+            for (size_t reverse = history_s.size(); reverse > 0; --reverse) {
+                const size_t index = reverse - 1;
+                alpha[index] = history_rho[index] * dot(history_s[index], direction);
+                for (size_t j = 0; j < n_parameters; ++j) {
+                    direction[j] -= (float) (alpha[index] * history_y[index][j]);
+                }
+            }
+            double h_diag = 1.0;
+            if (!history_s.empty()) {
+                const size_t last = history_s.size() - 1;
+                const double ys = dot(history_y[last], history_s[last]);
+                const double yy = dot(history_y[last], history_y[last]);
+                if (yy > 0.0) h_diag = ys / yy;
+            }
+            for (float & value : direction) value = (float) (value * h_diag);
+            for (size_t index = 0; index < history_s.size(); ++index) {
+                const double beta = history_rho[index] * dot(history_y[index], direction);
+                const double coefficient = alpha[index] - beta;
+                for (size_t j = 0; j < n_parameters; ++j) {
+                    direction[j] += (float) (coefficient * history_s[index][j]);
+                }
+            }
+            for (float & value : direction) value = -value;
+
+            double directional_derivative = dot(current_gradient, direction);
+            if (!(directional_derivative < -1e-12) || !std::isfinite(directional_derivative)) {
+                history_s.clear();
+                history_y.clear();
+                history_rho.clear();
+                direction = current_gradient;
+                for (float & value : direction) value = -value;
+                directional_derivative = -dot(current_gradient, current_gradient);
+            }
+
+            double step = options.learning_rate;
+            if (total_iterations == 0) {
+                double gradient_l1 = 0.0;
+                for (float value : current_gradient) gradient_l1 += std::abs(value);
+                if (gradient_l1 > 0.0) step *= std::min(1.0, 1.0 / gradient_l1);
+            }
+
+            std::vector<float> next_parameters, next_gradient;
+            double next_loss = 0.0;
+            double accepted_step = 0.0;
+            if (!line_search(parameters, current_loss, direction,
+                             directional_derivative, step, function_evaluations, max_evaluations,
+                             next_parameters, next_loss, next_gradient, accepted_step)) {
+                converged = true;
+                break;
+            }
+
+            std::vector<float> s_vector(n_parameters), y_vector(n_parameters);
+            for (size_t i = 0; i < n_parameters; ++i) {
+                s_vector[i] = next_parameters[i] - parameters[i];
+                y_vector[i] = next_gradient[i] - current_gradient[i];
+            }
+            const double ys = dot(y_vector, s_vector);
+            if (ys > 1e-10 && std::isfinite(ys)) {
+                if ((int32_t) history_s.size() == options.ara_history_size) {
+                    history_s.erase(history_s.begin());
+                    history_y.erase(history_y.begin());
+                    history_rho.erase(history_rho.begin());
+                }
+                history_s.push_back(std::move(s_vector));
+                history_y.push_back(std::move(y_vector));
+                history_rho.push_back(1.0 / ys);
+            }
+
+            const double previous_loss = current_loss;
+            parameters.swap(next_parameters);
+            current_loss = next_loss;
+            current_gradient.swap(next_gradient);
+            ++total_iterations;
+
+            if (max_abs(current_gradient) <= 1e-7f ||
+                std::abs(previous_loss - current_loss) < 1e-9 ||
+                accepted_step * max_abs(direction) < 1e-9) {
+                converged = true;
+                break;
+            }
+            if (function_evaluations >= max_evaluations) break;
+        }
+    }
+
+    std::vector<float> final_a(parameters.begin(), parameters.begin() + n_a);
+    std::vector<float> final_b(parameters.begin() + n_a, parameters.end());
+    return write_lora_tensor(lora_a, final_a) && write_lora_tensor(lora_b, final_b);
+}
 }
 
 bool heretic_run_abliteration(
@@ -564,7 +846,7 @@ bool heretic_run_abliteration(
         std::vector<float> A, B;
         if (!make_lora_factors_abliteration(weights, (int32_t) input_dim, (int32_t) output_dim,
                                             direction, options.strength, options.row_normalization,
-                                            rank, A, B, 42u + (uint32_t) layer)) {
+                                            rank, A, B, 42u)) {
             LOG_ERR("%s: failed to form LoRA update for %s\n", __func__, item.first.c_str());
             return false;
         }
@@ -619,6 +901,7 @@ bool heretic_run_ara(
     lora_tensors adapters = alloc_lora_tensors(train_tensors, exact_tensor_targets(train_tensors), rank, rng, n_layer);
     if (adapters.refs.empty()) return false;
 
+    std::mt19937 ara_initializer_rng(42);
     size_t updated = 0;
     for (const auto & item : train_tensors) {
         const int32_t layer = tensor_layer(item.first);
@@ -627,7 +910,7 @@ bool heretic_run_ara(
         if (ref == adapters.refs.end()) continue;
         const bool ok = optimize_ara_module(item.first, item.second, model_tensors,
                                             capture.modules.at(item.first), options, rank,
-                                            ref->second.first, ref->second.second);
+                                            ref->second.first, ref->second.second, ara_initializer_rng);
         if (!ok) {
             LOG_ERR("%s: ARA optimization failed for %s\n", __func__, item.first.c_str());
             return false;

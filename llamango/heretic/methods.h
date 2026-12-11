@@ -15,13 +15,13 @@ struct heretic_options {
     std::string output;
     std::string model_path;
     int32_t rank = 3;
-    int32_t ara_steps = 20;
+    int32_t ara_steps = 5;
     int32_t neighbors = 5;
     int32_t start_layer = 0;
     int32_t end_layer = -1;
-    int32_t max_prompts_per_group = 128;
+    int32_t max_prompts_per_group = 0;
     float strength = 1.0f;
-    float learning_rate = 0.01f;
+    float learning_rate = 1.0f;
     float preserve_good_weight = 1.0f;
     float steer_bad_weight = 0.1f;
     float overcorrect_relative_weight = 0.5f;
@@ -30,6 +30,8 @@ struct heretic_options {
     bool preserve_row_magnitudes = true;
     std::string row_normalization = "full"; // none|pre|full
     bool apply_chat_template = false;
+    int32_t ara_max_iter = 20;
+    int32_t ara_history_size = 10;
 };
 
 bool heretic_run_abliteration(

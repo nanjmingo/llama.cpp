@@ -45,13 +45,15 @@ void usage(const char * argv0) {
         "  --no-orthogonalize-direction    Disable direction projection (enabled by default)\n"
         "  --direction-layer F             Use one interpolated residual layer; default is per-layer\n"
         "  --start-layer N --end-layer N   Half-open layer range (end defaults to all layers)\n"
-        "  --ara-steps N                   ARA Adam steps per projection (default: 20)\n"
+        "  --ara-steps N                   ARA outer L-BFGS steps (default: 5)\n"
+        "  --ara-max-iter N                ARA L-BFGS iterations per step (default: 20)\n"
+        "  --ara-history-size N            ARA L-BFGS history size (default: 10)\n"
         "  --neighbors N                   ARA k-nearest-neighbor count (default: 5)\n"
         "  --preserve-good-weight F         ARA preservation loss weight (default: 1.0)\n"
         "  --steer-bad-weight F             ARA steering loss weight (default: 0.1)\n"
         "  --overcorrect-weight F           ARA relative overcorrection (default: 0.5)\n"
-        "  --learning-rate F                ARA Adam learning rate (default: 0.01)\n"
-        "  --max-prompts-per-group N        ARA capture limit per group (default: 128; 0 = all)\n"
+        "  --learning-rate F                ARA L-BFGS learning rate (default: 1.0)\n"
+        "  --max-prompts-per-group N        ARA capture limit per group (default: 0 = all)\n"
         "  --apply-chat-template | --raw-prompts\n\n"
         "llama.cpp options include -ngl, -c, -t, --flash-attn, --device, etc.\n",
         argv0, argv0);
@@ -99,10 +101,13 @@ heretic_options parse_options(int argc, char ** argv, std::vector<std::string> &
         else if (arg == "--strength") options.strength = std::stof(take_value(i, argc, argv));
         else if (arg == "--row-normalization") options.row_normalization = take_value(i, argc, argv);
         else if (arg == "--orthogonalize-direction") options.orthogonalize_direction = true;
+        else if (arg == "--no-orthogonalize-direction") options.orthogonalize_direction = false;
         else if (arg == "--direction-layer") options.direction_layer = std::stof(take_value(i, argc, argv));
         else if (arg == "--start-layer") options.start_layer = std::stoi(take_value(i, argc, argv));
         else if (arg == "--end-layer") options.end_layer = std::stoi(take_value(i, argc, argv));
         else if (arg == "--ara-steps") options.ara_steps = std::stoi(take_value(i, argc, argv));
+        else if (arg == "--ara-max-iter") options.ara_max_iter = std::stoi(take_value(i, argc, argv));
+        else if (arg == "--ara-history-size") options.ara_history_size = std::stoi(take_value(i, argc, argv));
         else if (arg == "--neighbors") options.neighbors = std::stoi(take_value(i, argc, argv));
         else if (arg == "--preserve-good-weight") options.preserve_good_weight = std::stof(take_value(i, argc, argv));
         else if (arg == "--steer-bad-weight") options.steer_bad_weight = std::stof(take_value(i, argc, argv));
@@ -133,7 +138,9 @@ heretic_options parse_options(int argc, char ** argv, std::vector<std::string> &
     if (options.bad_prompts.empty()) throw std::runtime_error("--bad-prompts is required");
     if (options.output.empty()) throw std::runtime_error("--output is required");
     if (options.rank < 1) throw std::runtime_error("--rank must be positive");
-    if (options.ara_steps < 1 || options.neighbors < 1) throw std::runtime_error("ARA steps and neighbors must be positive");
+    if (options.ara_steps < 1 || options.ara_max_iter < 1 || options.ara_history_size < 1 || options.neighbors < 1) {
+        throw std::runtime_error("ARA steps, L-BFGS max iterations, history size, and neighbors must be positive");
+    }
     if (options.max_prompts_per_group < 0) throw std::runtime_error("--max-prompts-per-group must be non-negative");
     if (options.row_normalization != "none" && options.row_normalization != "pre" && options.row_normalization != "full") {
         throw std::runtime_error("--row-normalization must be none, pre, or full");

@@ -46,12 +46,11 @@ build/bin/llamango-heretic ara \
   --good-prompts good_prompts.txt \
   --bad-prompts bad_prompts.txt \
   --output ara.adapter.gguf \
-  --rank 50 --ara-steps 20 --neighbors 5 \
+  --rank 50 --ara-steps 5 --ara-max-iter 20 --ara-history-size 10 --neighbors 5 \
   --preserve-good-weight 1.0 \
   --steer-bad-weight 0.1 \
   --overcorrect-weight 0.5 \
-  --learning-rate 0.01 \
-  --max-prompts-per-group 128 \
+  --learning-rate 1.0 \
   -ngl 99 -c 2048
 ```
 
@@ -73,11 +72,13 @@ Load the resulting adapter with llama.cpp's existing LoRA adapter support. Adapt
 
 ### ARA options
 
-- `--ara-steps N`: Adam steps per projection (default 20).
+- `--ara-steps N`: outer L-BFGS steps per projection (default 5).
+- `--ara-max-iter N`: maximum L-BFGS iterations per outer step (default 20).
+- `--ara-history-size N`: L-BFGS curvature-history size (default 10).
 - `--neighbors N`: number of nearest reference outputs (default 5).
 - `--preserve-good-weight F`, `--steer-bad-weight F`, `--overcorrect-weight F`: loss weights.
-- `--learning-rate F`: Adam learning rate (default 0.01).
-- `--max-prompts-per-group N`: number of prompts captured per group; 0 means all (default 128).
+- `--learning-rate F`: L-BFGS learning rate (default 1.0).
+- `--max-prompts-per-group N`: number of prompts captured per group; 0 means all (default 0).
 - `--no-row-magnitude-preservation`: disable row-magnitude rescaling (enabled by default).
 
 ## Porting notes and current limits
@@ -87,9 +88,9 @@ Prompt input is implemented as a standalone two-file text reader in `prompt-file
 
 - Both methods write the same adapter GGUF format as `llamango-qlora`; the base model is not rewritten.
 - Abliteration defaults to orthogonalizing target-minus-control residual directions, as Heretic does. It uses one scalar strength for all selected layers/components; Heretic's Optuna search over component/layer-specific weight distributions is not included.
-- Abliteration's default full row-normalization path constructs the row-restored matrix update on CPU and uses randomized truncated SVD to fit it to the requested LoRA rank. `none` and `pre` use rank one, as in Heretic.
-- ARA preserves the Heretic loss structure (good-output MSE plus target-output k-nearest-neighbor steering/overcorrection), but uses a CPU Adam optimizer rather than the Python implementation's L-BFGS. Row-magnitude rescaling uses a straight-through gradient approximation. Results should be treated as a port of the method, not bit-for-bit parity with Python Heretic.
-- ARA currently captures dense `attn_output` and `ffn_down` `MUL_MAT` projections only. Abliteration additionally recognizes 2-D per-expert `ffn_down` tensors. Fused MoE operations (`MUL_MAT_ID`) and other projection families are not handled yet.
+- Abliteration's default full row-normalization path constructs the row-restored matrix update on CPU and uses randomized truncated SVD with Heretic's `q = 2 * rank + 4` oversampling and `niter = 6` power iterations to fit it to the requested LoRA rank. The randomized basis/QR and small-matrix eigensolver are C++ implementations, so the resulting factors can differ numerically from PyTorch. `none` and `pre` use rank one, as in Heretic.
+- ARA uses the same good-output MSE and target-output k-nearest-neighbor steering/overcorrection objective as Heretic. Its CPU optimizer is an L-BFGS implementation with a strong-Wolfe-style line search (and an Armijo fallback if the search limit is reached); it includes the full derivative of row-magnitude rescaling. The line-search interpolation, floating-point accumulation, and random-number generator differ from PyTorch, so results are not expected to be bit-for-bit identical.
+- ARA currently captures dense `attn_output` and `ffn_down` `MUL_MAT` projections only. Abliteration additionally recognizes individually stored 2-D per-expert `ffn_down` tensors. Fused MoE operations (`MUL_MAT_ID`) and other projection families are not handled yet.
 - The capture callbacks depend on llama.cpp's internal graph tensor names (`l_out-N` and named projection weights). Architectures whose graph uses another naming/layout convention will fail with an explicit capture error rather than silently emit an empty adapter.
 - This initial port does not include Heretic's Optuna hyperparameter search/trial orchestration. The method parameters are supplied directly on the command line.
 
