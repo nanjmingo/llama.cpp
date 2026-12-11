@@ -78,6 +78,38 @@ static __global__ void scale_add_f32(const float * x, const float * add, float *
     dst[i] = __fadd_rn(scaled, add[i]);
 }
 
+// Process four contiguous elements per thread when all tensor pointers are 16-byte aligned.
+static __global__ void scale_add_f32_vec4(const float * x, const float * add, float * dst,
+                                          const float scale, const float bias, const uint32_t k) {
+    ggml_cuda_pdl_lc();
+    const uint64_t i = ((uint64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+
+    ggml_cuda_pdl_sync();
+    if (i >= k) {
+        return;
+    }
+
+    if (i + 3 < k) {
+        const float4 x4   = *reinterpret_cast<const float4 *>(x + i);
+        const float4 add4 = *reinterpret_cast<const float4 *>(add + i);
+        const float4 result = make_float4(
+            __fadd_rn(__fmaf_rn(scale, x4.x, bias), add4.x),
+            __fadd_rn(__fmaf_rn(scale, x4.y, bias), add4.y),
+            __fadd_rn(__fmaf_rn(scale, x4.z, bias), add4.z),
+            __fadd_rn(__fmaf_rn(scale, x4.w, bias), add4.w));
+        *reinterpret_cast<float4 *>(dst + i) = result;
+    } else {
+        // Handle the final one to three elements without an out-of-bounds vector access.
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (i + j < k) {
+                const float scaled = __fmaf_rn(scale, x[i + j], bias);
+                dst[i + j] = __fadd_rn(scaled, add[i + j]);
+            }
+        }
+    }
+}
+
 void ggml_cuda_op_scale_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * scale_node) {
     const ggml_tensor * src0 = scale_node->src[0];
     const ggml_tensor * add  = dst->src[0] == scale_node ? dst->src[1] : dst->src[0];
@@ -93,10 +125,30 @@ void ggml_cuda_op_scale_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
 
     const int64_t n = ggml_nelements(src0);
     GGML_ASSERT(n <= std::numeric_limits<uint32_t>::max());
-    const int64_t num_blocks = (n + CUDA_SCALE_BLOCK_SIZE - 1) / CUDA_SCALE_BLOCK_SIZE;
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
-        MIN(MAX_GRIDDIM_X, num_blocks), CUDA_SCALE_BLOCK_SIZE, 0, ctx.stream());
-    ggml_cuda_kernel_launch(scale_add_f32, launch_params,
-        (const float *) src0->data, (const float *) add->data, (float *) dst->data,
-        factor, bias, (uint32_t) n);
+    if (n == 0) {
+        return;
+    }
+
+    const float * x_data   = (const float *) src0->data;
+    const float * add_data = (const float *) add->data;
+    float * dst_data       = (float *) dst->data;
+    const bool vector_aligned = n >= 4 &&
+        (reinterpret_cast<uintptr_t>(x_data)   % alignof(float4)) == 0 &&
+        (reinterpret_cast<uintptr_t>(add_data) % alignof(float4)) == 0 &&
+        (reinterpret_cast<uintptr_t>(dst_data) % alignof(float4)) == 0;
+
+    if (vector_aligned) {
+        const int64_t vector_count = n / 4 + (n % 4 != 0);
+        const int64_t num_blocks = (vector_count + CUDA_SCALE_BLOCK_SIZE - 1) / CUDA_SCALE_BLOCK_SIZE;
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+            MIN(MAX_GRIDDIM_X, num_blocks), CUDA_SCALE_BLOCK_SIZE, 0, ctx.stream());
+        ggml_cuda_kernel_launch(scale_add_f32_vec4, launch_params,
+            x_data, add_data, dst_data, factor, bias, (uint32_t) n);
+    } else {
+        const int64_t num_blocks = (n + CUDA_SCALE_BLOCK_SIZE - 1) / CUDA_SCALE_BLOCK_SIZE;
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+            MIN(MAX_GRIDDIM_X, num_blocks), CUDA_SCALE_BLOCK_SIZE, 0, ctx.stream());
+        ggml_cuda_kernel_launch(scale_add_f32, launch_params,
+            x_data, add_data, dst_data, factor, bias, (uint32_t) n);
+    }
 }
