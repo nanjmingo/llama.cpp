@@ -25,6 +25,8 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 
+#include "llamango-model.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
@@ -1527,6 +1529,9 @@ bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
     const auto it_src1 = prec_src1.find(key);
     if (it_src1 != prec_src1.end()) {
         applied |= ggml_prec_set_src(res, it_src1->second, 1);
+    } else {
+        auto prec = llamango_prec_policy_resolve(compute_type, key->type);
+        applied |= ggml_prec_set_src(res, prec, 1);
     }
 
     return applied;
@@ -3143,7 +3148,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr,
                             filter,
                             nullptr,
-                            nullptr);
+                            nullptr,
+                            "",
+                            params.no_alloc_kv_cache);
                 } else {
                     // Main context: DSA cache for the trunk layers only - the nextn
                     // layer(s) are never attended by the trunk graph.
@@ -3282,7 +3289,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr,
                             nullptr,
                             nullptr,
-                            nullptr);
+                            nullptr,
+                            "",
+                            params.no_alloc_kv_cache);
                 } else {
                     // only "full" layers own an indexer, so the shared layers need no indexer cache
                     llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return hparams.is_indexer_full(il); };
@@ -3330,7 +3339,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr,
                             filter,
                             nullptr,
-                            nullptr);
+                            nullptr,
+                            "",
+                            params.no_alloc_kv_cache);
                 } else {
                     // main context: DSA cache for the trunk full-attention layers plus a window-sized SWA cache
                     llama_kv_cache::layer_filter_cb filter_mla = nullptr;
@@ -3527,7 +3538,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                             params.no_alloc_kv_cache);
                     } else if (needs_mem_idx) {
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
@@ -3569,7 +3581,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                             params.no_alloc_kv_cache);
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;
@@ -3644,7 +3657,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     nullptr,
                                     filter,
                                     reuse,
-                                    share);
+                                    share,
+                                    params.no_alloc_kv_cache);
                         }
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
@@ -3665,7 +3679,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 nullptr,
                                 filter,
                                 nullptr,
-                                nullptr);
+                                nullptr,
+                                "",
+                                params.no_alloc_kv_cache);
                     }
                 }
             }

@@ -922,6 +922,8 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    bool training_graph = false;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -997,6 +999,7 @@ struct llm_graph_params {
             h_nextn_src   == other.h_nextn_src   &&
             model == other.model &&
             gtype == other.gtype &&
+            training_graph == other.training_graph &&
             cvec  == other.cvec  &&
             loras == other.loras &&
             cross == other.cross;
@@ -1186,6 +1189,10 @@ struct llm_graph_context {
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
+
+    mutable std::vector<ggml_tensor *> shared_kv_k;
+    mutable std::vector<ggml_tensor *> shared_kv_v;
+    const bool training_graph;
 
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;
@@ -1622,6 +1629,9 @@ struct llm_graph_context {
             ggml_tensor * dense_2,
             ggml_tensor * dense_2_b,
             ggml_tensor * dense_3) const;
+
+    bool use_shared_kv_direct() const;
+    void resolve_shared_kv(uint32_t il, ggml_tensor * & k, ggml_tensor * & v) const;
 };
 
 // TODO: better name
