@@ -146,10 +146,22 @@ std::vector<std::string> resolve_lora_targets(
     return targets;
 }
 
+bool enable_cuda_graph_cache_eviction_on_idle() {
+#if defined(_WIN32)
+    return _putenv_s("GGML_CUDA_GRAPH_EVICT_ON_IDLE", "1") == 0;
+#else
+    return setenv("GGML_CUDA_GRAPH_EVICT_ON_IDLE", "1", 1) == 0;
+#endif
+}
+
 }
 
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
+    if (!enable_cuda_graph_cache_eviction_on_idle()) {
+        std::fprintf(stderr, "failed to enable QLoRA CUDA graph cache eviction on idle\n");
+        return 1;
+    }
 
     qlora_params qparams;
     common_params params;

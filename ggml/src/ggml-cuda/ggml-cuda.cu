@@ -888,9 +888,12 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
 
 #ifdef USE_CUDA_GRAPH
 ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
-    // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
+    // QLoRA can leave long gaps between graph calls while rebuilding full-context training windows.
+    // In that mode, evict stale entries on the first call after an idle period instead of postponing
+    // the sweep by another 10s on every window. Other applications keep the existing grace period.
+    static const bool evict_on_idle = getenv("GGML_CUDA_GRAPH_EVICT_ON_IDLE") != nullptr;
     if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
-        next_graph_eviction_time = time_now + 10'000'000;
+        next_graph_eviction_time = time_now + (evict_on_idle ? 0 : 10'000'000);
     }
     last_graph_use_time = time_now;
 
