@@ -32,6 +32,8 @@ extern "C" {
         GGML_OPT_LOSS_TYPE_SUM,
         GGML_OPT_LOSS_TYPE_CROSS_ENTROPY,
         GGML_OPT_LOSS_TYPE_MEAN_SQUARED_ERROR,
+        GGML_OPT_LOSS_TYPE_SPARSE_CROSS_ENTROPY,
+        GGML_OPT_LOSS_TYPE_FUSED_LINEAR_CROSS_ENTROPY,
     };
 
     // ====== Dataset ======
@@ -127,6 +129,8 @@ extern "C" {
 
         // only GGML_OPT_OPTIMIZER_TYPE_ADAMW needs m, v momenta per parameter tensor
         enum ggml_opt_optimizer_type optimizer;
+
+        enum ggml_type optimizer_state_type;
     };
 
     // get parameters for an optimization context with defaults set where possible
@@ -249,6 +253,41 @@ extern "C" {
             int64_t                         nbatch_logical, // datapoints optimizer step, must be a multiple of ndata_batch in inputs/outputs
             float                           val_split,      // fraction of the dataset to use for validation, must be in [0.0f, 1.0f)
             bool                            silent);        // whether or not info prints to stderr should be suppressed
+
+    GGML_API ggml_opt_dataset_t ggml_opt_dataset_init_with_weights(
+            enum ggml_type type_data,
+            enum ggml_type type_label,
+            enum ggml_type type_weights,
+            int64_t        ne_datapoint,
+            int64_t        ne_label,
+            int64_t        ne_weights,
+            int64_t        ndata,
+            int64_t        ndata_shard);
+    GGML_API int64_t              ggml_opt_dataset_permutation_size(ggml_opt_dataset_t dataset);
+    GGML_API bool                 ggml_opt_dataset_get_permutation(ggml_opt_dataset_t dataset, int64_t * permutation, int64_t size);
+    GGML_API bool                 ggml_opt_dataset_set_permutation(ggml_opt_dataset_t dataset, const int64_t * permutation, int64_t size);
+    GGML_API struct ggml_tensor * ggml_opt_dataset_weights(ggml_opt_dataset_t dataset);
+    GGML_API void ggml_opt_dataset_get_batch_host_with_weights(
+            ggml_opt_dataset_t   dataset,
+            void               * data_batch,
+            size_t               nb_data_batch,
+            void               * labels_batch,
+            void               * weights_batch,
+            size_t               nb_weights_batch,
+            int64_t              ibatch);
+
+    GGML_API void ggml_opt_set_seed(ggml_opt_context_t opt_ctx, uint32_t seed);
+    GGML_API void ggml_opt_set_opt_period(ggml_opt_context_t opt_ctx, int32_t opt_period);
+    GGML_API void ggml_opt_set_activation_checkpointing(ggml_opt_context_t opt_ctx, bool enabled);
+    GGML_API void ggml_opt_set_loss_normalizer(ggml_opt_context_t opt_ctx, float loss_normalizer);
+    GGML_API size_t ggml_opt_state_size(ggml_opt_context_t opt_ctx);
+    GGML_API bool ggml_opt_state_export(ggml_opt_context_t opt_ctx, void * data, size_t size);
+    GGML_API bool ggml_opt_state_import(ggml_opt_context_t opt_ctx, const void * data, size_t size);
+
+    GGML_API struct ggml_tensor * ggml_opt_sparse_labels(ggml_opt_context_t opt_ctx);
+    GGML_API struct ggml_tensor * ggml_opt_sparse_label_weights(ggml_opt_context_t opt_ctx);
+    GGML_API bool ggml_opt_has_grad(ggml_opt_context_t opt_ctx, const struct ggml_tensor * node);
+    GGML_API void ggml_opt_result_last_loss(ggml_opt_result_t result, double * loss);
 
 
 #ifdef  __cplusplus
