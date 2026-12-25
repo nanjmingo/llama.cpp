@@ -4,6 +4,7 @@
 
 #include "ggml.h"
 #include "gguf.h"
+#include "llamango-ggml.h"
 
 #include <assert.h>
 #include <math.h>
@@ -139,6 +140,8 @@ GGML_API void ggml_rope_yarn_corr_dims(
     int n_dims, int n_ctx_orig, float freq_base, float beta_fast, float beta_slow, bool truncate, float dims[2]);
 
 GGML_API bool ggml_rope_get_truncate(const struct ggml_tensor * a);
+
+GGML_API int64_t ggml_flash_attn_back_offset(const struct ggml_tensor * back, int part);
 
 //
 // logging
@@ -399,6 +402,10 @@ struct ggml_cgraph {
     // an optional identifier that can be utilized to recognize same graphs if two non-zero values match
     // a value of 0 means it is not set and should be ignored
     uint64_t uid;
+
+    struct ggml_tensor ** backward_sources;
+    struct ggml_tensor ** backward_targets;
+    bool separate_backward_target_copies;
 };
 
 // returns a slice of cgraph with nodes [i0, i1)

@@ -71,6 +71,11 @@
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml.h"
+#include "ggml-cuda/fattn-back.cuh"
+#include "ggml-cuda/f16-scale.cuh"
+#include "ggml-cuda/mmid.cuh"
+#include "ggml-cuda/gated_delta_net_back.cuh"
+#include "ggml-cuda/fused-linear-cross-entropy.cuh"
 
 #include <algorithm>
 #include <array>
@@ -429,6 +434,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
         GGML_ASSERT(physical_share_count[physical_id] > 0);
         info.devices[id].physical_share_count = physical_share_count[physical_id];
         const size_t device_vram = prop.totalGlobalMem / info.devices[id].physical_share_count;
+        info.devices[id].total_vram = device_vram;
         const size_t device_vram_mib = device_vram / (1024 * 1024);
 
         info.default_tensor_split[id] = total_vram;
@@ -914,7 +920,7 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
 ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
     // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
     if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
-        next_graph_eviction_time = time_now + 10'000'000;
+        next_graph_eviction_time = time_now;
     }
     last_graph_use_time = time_now;
 
@@ -2018,7 +2024,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_get_rows(ctx, dst);
             break;
         case GGML_OP_GET_ROWS_BACK:
-            ggml_cuda_op_get_rows_back(ctx, dst);
+            if (dst->ne[2] > 1 || !ggml_is_contiguous(dst->src[1])) {
+                ggml_cuda_op_get_rows_back_batch(ctx, dst);
+            } else {
+                ggml_cuda_op_get_rows_back(ctx, dst);
+            }
             break;
         case GGML_OP_SET_ROWS:
             ggml_cuda_op_set_rows(ctx, dst);
@@ -2356,6 +2366,30 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 return false;
             }
             break;
+        case GGML_OP_EXT_MUL_MAT_ID_BACK:
+            ggml_cuda_mul_mat_id_back(ctx, dst);
+            break;
+        case GGML_OP_EXT_OUT_PROD_ID:
+            ggml_cuda_out_prod_id(ctx, dst);
+            break;
+        case GGML_OP_FLASH_ATTN_BACK:
+            ggml_cuda_op_flash_attn_back(ctx, dst);
+            break;
+        case GGML_OP_EXT_CROSS_ENTROPY_LOSS_SPARSE:
+            ggml_cuda_cross_entropy_loss_sparse(ctx, dst);
+            break;
+        case GGML_OP_EXT_FUSED_LINEAR_CROSS_ENTROPY:
+            ggml_cuda_fused_linear_cross_entropy(ctx, dst);
+            break;
+        case GGML_OP_EXT_GATED_DELTA_NET_BACK:
+            ggml_cuda_op_gated_delta_net_back(ctx, dst);
+            break;
+        case GGML_OP_EXT_CROSS_ENTROPY_LOSS_SPARSE_BACK:
+            ggml_cuda_cross_entropy_loss_sparse_back(ctx, dst);
+            break;
+        case GGML_OP_EXT_FUSED_LINEAR_CROSS_ENTROPY_BACK:
+            ggml_cuda_fused_linear_cross_entropy_back(ctx, dst);
+            break;
         default:
             return false;
     }
@@ -2519,6 +2553,10 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         if (ggml_cuda_is_view_or_noop(node)) {
             continue;
+        }
+
+        if (node->op == GGML_OP_EXT_OUT_PROD_ID || node->op == GGML_OP_EXT_MUL_MAT_ID_BACK) {
+            use_cuda_graph = false;
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -3687,8 +3725,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (op->op == GGML_OP_MUL_MAT_ID && b->type != GGML_TYPE_F32 && b->type != GGML_TYPE_BF16) {
                     return false;
                 }
+                const int cc_dev = ggml_cuda_info().devices[dev_ctx->device].cc;
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-                // the BF16 result paths are not tested on AMD and Moore Threads GPUs
+                // The BF16 result paths are not tested on AMD and Moore Threads GPUs.
                 if (op->type != GGML_TYPE_F32) {
                     return false;
                 }
@@ -3696,23 +3735,48 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
                     return false;
                 }
-                const int cc_dev = ggml_cuda_info().devices[dev_ctx->device].cc;
-                // the BF16 result paths are not tested on NVIDIA GPUs below compute capability 8.0
+                // The BF16 result paths are not tested on NVIDIA GPUs below compute capability 8.0.
                 if (op->type == GGML_TYPE_BF16 && GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev < GGML_CUDA_CC_AMPERE) {
                     return false;
                 }
-                const bool f32_src1_ok = GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev < GGML_CUDA_CC_AMPERE;
-                const enum ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
-                const bool fp8_id_mmvf = op->op == GGML_OP_MUL_MAT_ID &&
-                    a->type == GGML_TYPE_F8_E4M3 && (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_BF16) &&
-                    (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
-                    ggml_cuda_should_use_mmvf(a, b->type, op->type, cc_dev, ggml_cuda_info().devices[dev_ctx->device].warp_size, b->ne[2],
-                        /*mul_mat_id =*/ true);
-                if (prec_src1 == GGML_PREC_F32 && !fp8_id_mmvf && (op->op == GGML_OP_MUL_MAT_ID || !f32_src1_ok || a->type != GGML_TYPE_F32)) {
-                    return false;
-                }
-                if (prec_src1 == GGML_PREC_BF16 && (op->op == GGML_OP_MUL_MAT_ID || a->type != GGML_TYPE_F32)) {
-                    return false;
+                if (ggml_cuda_mul_mat_use_cublas_for_src1_precision(a, op)) {
+                    const enum ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
+                    const ggml_type compute_type = prec_src1 == GGML_PREC_F32 ? GGML_TYPE_F32 :
+                        prec_src1 == GGML_PREC_BF16 ? (fast_bf16_hardware_available(cc_dev) ? GGML_TYPE_BF16 : GGML_TYPE_F32) :
+                        (fast_fp16_hardware_available(cc_dev) ? GGML_TYPE_F16 : GGML_TYPE_F32);
+                    ggml_tensor src0_slice;
+                    const ggml_tensor * cublas_src0 = a;
+                    if (op->op == GGML_OP_MUL_MAT_ID) {
+                        src0_slice = *a;
+                        src0_slice.ne[2] = 1;
+                        src0_slice.nb[3] = src0_slice.nb[2];
+                        cublas_src0 = &src0_slice;
+                    }
+                    const bool src0_contiguous = ggml_is_contiguously_allocated(cublas_src0);
+                    const bool src0_convertible = cublas_src0->type == compute_type ||
+                        (compute_type == GGML_TYPE_F32 && (src0_contiguous ?
+                            ggml_get_to_fp32_cuda(cublas_src0->type) != nullptr : ggml_get_to_fp32_nc_cuda(cublas_src0->type) != nullptr)) ||
+                        (compute_type == GGML_TYPE_BF16 && (src0_contiguous ?
+                            ggml_get_to_bf16_cuda(cublas_src0->type) != nullptr : ggml_get_to_bf16_nc_cuda(cublas_src0->type) != nullptr)) ||
+                        (compute_type == GGML_TYPE_F16 && (src0_contiguous ?
+                            ggml_get_to_fp16_cuda(cublas_src0->type) != nullptr : ggml_get_to_fp16_nc_cuda(cublas_src0->type) != nullptr));
+                    if (!src0_convertible) {
+                        return false;
+                    }
+                } else {
+                    const bool f32_src1_ok = GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev < GGML_CUDA_CC_AMPERE;
+                    const enum ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
+                    const bool fp8_id_mmvf = op->op == GGML_OP_MUL_MAT_ID &&
+                        a->type == GGML_TYPE_F8_E4M3 && (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_BF16) &&
+                        (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
+                        ggml_cuda_should_use_mmvf(a, b->type, op->type, cc_dev,
+                            ggml_cuda_info().devices[dev_ctx->device].warp_size, b->ne[2], /*mul_mat_id =*/ true);
+                    if (prec_src1 == GGML_PREC_F32 && !fp8_id_mmvf && (op->op == GGML_OP_MUL_MAT_ID || !f32_src1_ok || a->type != GGML_TYPE_F32)) {
+                        return false;
+                    }
+                    if (prec_src1 == GGML_PREC_BF16 && (op->op == GGML_OP_MUL_MAT_ID || a->type != GGML_TYPE_F32)) {
+                        return false;
+                    }
                 }
 #ifdef GGML_USE_MUSA
                 const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
@@ -3764,7 +3828,29 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
             }
         case GGML_OP_OUT_PROD:
-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
+            {
+                if (op->type != GGML_TYPE_F32 || op->src[0] == nullptr || op->src[1] == nullptr ||
+                    op->src[1]->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                const ggml_type src0_type = op->src[0]->type;
+                const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
+                if (src0_type == GGML_TYPE_F32) {
+                    return true;
+                }
+                if (src0_type == GGML_TYPE_BF16) {
+                    const size_t type_size = ggml_type_size(src0_type);
+                    return op->src[0]->nb[0] == type_size && op->src[0]->nb[1] % type_size == 0 &&
+                        fast_bf16_hardware_available(cc);
+                }
+                if (src0_type == GGML_TYPE_F16) {
+                    const size_t type_size = ggml_type_size(src0_type);
+                    return op->src[0]->nb[0] == type_size && op->src[0]->nb[1] % type_size == 0 &&
+                        fast_fp16_hardware_available(cc);
+                }
+                return ggml_is_quantized(src0_type) && ggml_is_contiguous(op->src[0]) &&
+                    ggml_get_to_fp16_cuda(src0_type) != nullptr && fast_fp16_hardware_available(cc);
+            }
         case GGML_OP_GET_ROWS:
             {
                 switch (op->src[0]->type) {
@@ -3806,7 +3892,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
             }
         case GGML_OP_GET_ROWS_BACK:
-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->ne[2] == 1 && op->ne[3] == 1;
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                op->src[1]->type == GGML_TYPE_I32 && op->ne[3] == 1 &&
+                op->src[0]->ne[3] == 1 && op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
+                op->src[1]->ne[1] == op->ne[2] && op->src[0]->ne[2] == op->ne[2] &&
+                op->src[1]->nb[0] % sizeof(int32_t) == 0 && op->src[1]->nb[1] % sizeof(int32_t) == 0 &&
+                ggml_is_contiguous(op->src[0]);
         case GGML_OP_SET_ROWS:
             {
                 return (
@@ -4068,9 +4159,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_POOL_2D:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_ACC:
-            // TODO: extend support like so:
-            //return ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]);
-            return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+            return ggml_is_contiguous(op->src[0]) && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_SUM:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguously_allocated(op->src[0]);
         case GGML_OP_TOP_K:
@@ -4105,7 +4194,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_RWKV_WKV7:
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
-        case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
             // the kernels read every input as F32
             for (int i = 0; i < GGML_MAX_SRC && op->src[i]; ++i) {
@@ -4155,6 +4243,91 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return true;
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
 
+        case GGML_OP_EXT_OUT_PROD_ID: {
+            if (op->src[0] == nullptr || op->src[1] == nullptr || op->src[2] == nullptr ||
+                    op->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32 ||
+                    op->src[2]->type != GGML_TYPE_I32) {
+                return false;
+            }
+            if (op->src[0]->type == GGML_TYPE_F32) {
+                return true;
+            }
+            if (op->src[0]->type == GGML_TYPE_F16) {
+                const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
+                return op->src[0]->nb[0] == ggml_type_size(GGML_TYPE_F16) &&
+                    op->src[0]->nb[1] % ggml_type_size(GGML_TYPE_F16) == 0 &&
+                    fast_fp16_hardware_available(cc);
+            }
+            return false;
+        }
+        case GGML_OP_EXT_MUL_MAT_ID_BACK:
+            return op->type == GGML_TYPE_F32
+                && op->src[0] != nullptr && op->src[1] != nullptr && op->src[2] != nullptr && op->src[3] != nullptr
+                && (op->src[0]->type == GGML_TYPE_F32 || ggml_get_to_fp32_cuda(op->src[0]->type) != nullptr)
+                && ggml_is_contiguous(op->src[0])
+                && op->src[1]->type == GGML_TYPE_F32
+                && op->src[2]->type == GGML_TYPE_I32
+                && op->src[2]->nb[0] == sizeof(int32_t)
+                && op->src[2]->nb[1] % sizeof(int32_t) == 0;
+        case GGML_OP_EXT_GATED_DELTA_NET_BACK: {
+#ifdef GGML_USE_MUSA
+            return false;
+#else
+            for (int i = 0; i < 7; ++i) {
+                if (op->src[i] == nullptr || op->src[i]->type != GGML_TYPE_F32) {
+                    return false;
+                }
+            }
+            const ggml_tensor * q = op->src[0];
+            const ggml_tensor * k = op->src[1];
+            const ggml_tensor * v = op->src[2];
+            const ggml_tensor * g = op->src[3];
+            const ggml_tensor * beta = op->src[4];
+            const ggml_tensor * state = op->src[5];
+            const ggml_tensor * d = op->src[6];
+            const int64_t S_v = v->ne[0];
+            if ((S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) ||
+                q->ne[0] != S_v || k->ne[0] != S_v) {
+                return false;
+            }
+            return op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous_rows(q) && ggml_is_contiguous_rows(k) && ggml_is_contiguous_rows(v) &&
+                   ggml_are_same_stride(q, k) && ggml_is_contiguous(state) && ggml_is_contiguous(d) &&
+                   (g->ne[0] == S_v ? ggml_is_contiguous(g) && ggml_is_contiguous(beta)
+                                    : g->ne[0] == 1 && ggml_are_same_stride(g, beta));
+#endif
+        }
+        case GGML_OP_FLASH_ATTN_BACK:
+            return ggml_cuda_flash_attn_back_supported(op);
+        case GGML_OP_OPT_STEP_ADAMW: {
+            const ggml_tensor * x = op->src[0];
+            const ggml_tensor * g = op->src[1];
+            const ggml_tensor * m = op->src[2];
+            const ggml_tensor * v = op->src[3];
+            const ggml_tensor * pars = op->src[4];
+            if (!x || !g || !m || !v || !pars || op->type != x->type ||
+                (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_F16 &&
+                 x->type != GGML_TYPE_BF16) ||
+                g->type != GGML_TYPE_F32 || m->type != v->type ||
+                (m->type != GGML_TYPE_F32 && m->type != GGML_TYPE_F16 &&
+                 m->type != GGML_TYPE_BF16) ||
+                pars->type != GGML_TYPE_F32 || ggml_nelements(pars) != 7 ||
+                !ggml_are_same_shape(x, g) || !ggml_is_contiguous(x) ||
+                !ggml_is_contiguous(g) || !ggml_is_contiguous(m) ||
+                !ggml_is_contiguous(v) || !ggml_is_contiguous(pars)) {
+                return false;
+            }
+            return ggml_are_same_shape(x, m) && ggml_are_same_shape(x, v);
+        }
+        case GGML_OP_EXT_FUSED_LINEAR_CROSS_ENTROPY:
+            return op->src[0] && op->src[1] && op->src[1]->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+        case GGML_OP_EXT_FUSED_LINEAR_CROSS_ENTROPY_BACK:
+            return op->src[1] && op->src[2] && op->src[2]->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op->src[2]);
+        case GGML_OP_EXT_CROSS_ENTROPY_LOSS_SPARSE:
+        case GGML_OP_EXT_CROSS_ENTROPY_LOSS_SPARSE_BACK:
+            return true;
         default:
             return false;
     }
@@ -4173,6 +4346,7 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
         case GGML_OP_MUL_MAT:
             return op->ne[1];
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_EXT_MUL_MAT_ID_BACK:
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
             return op->ne[2];
