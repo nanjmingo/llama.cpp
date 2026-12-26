@@ -121,8 +121,8 @@ public:
                        bool   is_indexer = false,
         // keep the K/V of the filtered layers (all if filter_mmap is null) in a file in this dir, mapped to host memory
                  const char *   mmap_dir = nullptr,
-        const layer_filter_cb & filter_mmap = nullptr);
-
+        const layer_filter_cb & filter_mmap = nullptr,
+                         bool   no_alloc_kv_cache = false);
     ~llama_kv_cache() = default;
 
     // the K/V of layer il are in the file-backed host buffer
@@ -376,6 +376,8 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    const bool no_alloc_kv_cache_data = false;
 
     size_t total_size() const;
 

@@ -21,6 +21,8 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 
+#include "llamango-model.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
@@ -1537,6 +1539,9 @@ bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
     const auto it_src1 = prec_src1.find(key);
     if (it_src1 != prec_src1.end()) {
         applied |= ggml_prec_set_src(res, it_src1->second, 1);
+    } else {
+        auto prec = llamango_prec_policy_resolve(compute_type, key->type);
+        applied |= ggml_prec_set_src(res, prec, 1);
     }
 
     return applied;
@@ -3148,7 +3153,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* offload           */ cparams.offload_kqv,
             /* unified           */ cparams.kv_unified,
             /* filter_attn       */ std::move(layers.attn),
-            /* filter_recr       */ std::move(layers.recr));
+            /* filter_recr       */ std::move(layers.recr),
+            /* no_alloc_kv_cache */ params.no_alloc_kv_cache);
     }
 
     if (layers.use_idx) {
@@ -3202,7 +3208,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         /* offload           */ cparams.offload_kqv,
         /* unified           */ cparams.kv_unified,
         /* filter_attn       */ std::move(layers.attn),
-        /* filter_recr       */ std::move(layers.recr));
+        /* filter_recr       */ std::move(layers.recr),
+        /* attn_mmap_dir     */ nullptr,
+        /* filter_attn_mmap  */ nullptr,
+        /* no_alloc_kv_cache */ params.no_alloc_kv_cache);
 }
 
 llama_model::memory_layers llama_model::get_memory_layers(const llama_memory_params & /*params*/, const llama_cparams & /*cparams*/) const {
@@ -3240,7 +3249,8 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
                 layers.share ? llama_get_memory(cparams.ctx_other) : nullptr,
                 filter,
                 layers.reuse,
-                layers.share);
+                layers.share,
+                params.no_alloc_kv_cache);
     }
 
     GGML_ASSERT(!hparams.is_swa_any());
@@ -3261,7 +3271,12 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
             nullptr,
             filter,
             nullptr,
-            nullptr);
+            nullptr,
+            "",
+            false,
+            nullptr,
+            nullptr,
+            params.no_alloc_kv_cache);
 }
 
 llama_model::memory_layers llama_model::get_memory_layers_trunk() const {
