@@ -169,7 +169,8 @@ bool is_shared_kv_lora_tensor(const std::string & name, const llama_hparams & hp
         return false;
     }
 
-    return !hparams.has_kv(static_cast<uint32_t>(layer));
+    const uint32_t il = static_cast<uint32_t>(layer);
+    return hparams.kv_source_impl[il] != il;
 }
 
 }
