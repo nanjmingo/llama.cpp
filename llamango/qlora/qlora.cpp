@@ -146,6 +146,32 @@ std::vector<std::string> resolve_lora_targets(
     return targets;
 }
 
+bool is_shared_kv_lora_tensor(const std::string & name, const llama_hparams & hparams) {
+    static const std::string attn_k_suffix = ".attn_k.weight";
+    static const std::string attn_v_suffix = ".attn_v.weight";
+    if ((name.size() < attn_k_suffix.size() ||
+            name.compare(name.size() - attn_k_suffix.size(), attn_k_suffix.size(), attn_k_suffix) != 0) &&
+        (name.size() < attn_v_suffix.size() ||
+            name.compare(name.size() - attn_v_suffix.size(), attn_v_suffix.size(), attn_v_suffix) != 0)) {
+        return false;
+    }
+
+    const size_t block_pos = name.find("blk.");
+    if (block_pos == std::string::npos) {
+        return false;
+    }
+
+    const char * layer_start = name.c_str() + block_pos + 4;
+    char * layer_end = nullptr;
+    const long layer = std::strtol(layer_start, &layer_end, 10);
+    if (layer_end == layer_start || *layer_end != '.' || layer < 0 ||
+            layer >= static_cast<long>(hparams.n_layer_all)) {
+        return false;
+    }
+
+    return !hparams.has_kv(static_cast<uint32_t>(layer));
+}
+
 }
 
 int main(int argc, char ** argv) {
@@ -352,8 +378,23 @@ int main(int argc, char ** argv) {
         if (temporary_adapter_file.path.empty()) {
             return 1;
         }
+        std::vector<std::pair<std::string, ggml_tensor *>> trainable_model_tensors;
+        trainable_model_tensors.reserve(model->tensors_by_name.size());
+        size_t n_shared_kv_lora_tensors = 0;
+        for (const auto & entry : model->tensors_by_name) {
+            if (is_shared_kv_lora_tensor(entry.first, model->hparams)) {
+                ++n_shared_kv_lora_tensors;
+                continue;
+            }
+            trainable_model_tensors.push_back(entry);
+        }
+        if (n_shared_kv_lora_tensors > 0) {
+            LOG_INF("%s: excluding %zu attn_k/attn_v LoRA target(s) from Shared-KV layers; those projections are unused\n",
+                    __func__, n_shared_kv_lora_tensors);
+        }
+
         const std::vector<std::string> targets = resolve_lora_targets(
-            qparams, model->tensors_by_name, llama_model_n_layer(model));
+            qparams, trainable_model_tensors, llama_model_n_layer(model));
         if (targets.empty()) {
             LOG_ERR("%s: no supported default LoRA targets are present in the model\n", __func__);
             return 1;
@@ -375,8 +416,15 @@ int main(int argc, char ** argv) {
                 lora_alpha, rng, llama_model_n_layer(model), qparams.freeze_layers, lora_type);
         } else {
             prepared = alloc_lora_tensors(
-                model->tensors_by_name, targets, qparams.lora_rank, rng,
+                trainable_model_tensors, targets, qparams.lora_rank, rng,
                 llama_model_n_layer(model), qparams.freeze_layers, lora_type);
+        }
+        for (auto it = prepared.refs.begin(); it != prepared.refs.end();) {
+            if (is_shared_kv_lora_tensor(it->first, model->hparams)) {
+                it = prepared.refs.erase(it);
+            } else {
+                ++it;
+            }
         }
         if (prepared.refs.empty()) {
             return 1;
