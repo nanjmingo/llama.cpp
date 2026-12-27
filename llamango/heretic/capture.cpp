@@ -33,6 +33,13 @@ bool read_tensor_row(const ggml_tensor * tensor, int32_t token, std::vector<floa
         error = "tensor has no elements in dimension 0";
         return false;
     }
+    const int64_t count = tensor->ne[0];
+    const size_t offset = (size_t) token * tensor->nb[1];
+    values.resize((size_t) count);
+    if (tensor->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(tensor, values.data(), offset, (size_t) count * sizeof(float));
+        return true;
+    }
     const ggml_type_traits * traits = ggml_get_type_traits(tensor->type);
     if (!traits) {
         error = std::string("no type traits for ") + ggml_type_name(tensor->type);
@@ -42,11 +49,9 @@ bool read_tensor_row(const ggml_tensor * tensor, int32_t token, std::vector<floa
         error = std::string("no to_float conversion for ") + ggml_type_name(tensor->type);
         return false;
     }
-    const int64_t count = tensor->ne[0];
     const size_t row_bytes = ggml_row_size(tensor->type, count);
     std::vector<uint8_t> encoded(row_bytes);
-    ggml_backend_tensor_get(tensor, encoded.data(), (size_t) token * tensor->nb[1], row_bytes);
-    values.resize((size_t) count);
+    ggml_backend_tensor_get(tensor, encoded.data(), offset, row_bytes);
     traits->to_float(encoded.data(), values.data(), count);
     return true;
 }
@@ -73,7 +78,7 @@ std::string direction_group_diagnostics(
         ", row read failures=" + std::to_string(diagnostics.read_failures);
     if (!diagnostics.last_name.empty()) {
         result += "; last candidate=" + diagnostics.last_name + " shape=" + diagnostics.last_shape +
-            " expected token rows=" + std::to_string(diagnostics.expected_tokens);
+            " prompt token count=" + std::to_string(diagnostics.expected_tokens);
     }
     if (!diagnostics.last_mismatch.empty()) result += "; last rejected candidate=" + diagnostics.last_mismatch;
     if (!diagnostics.last_read_error.empty()) result += "; last read error=" + diagnostics.last_read_error;
@@ -132,11 +137,11 @@ bool direction_eval_callback(ggml_tensor * tensor, bool ask, void * userdata) {
         diagnostics.last_name = name ? name : "<unnamed>";
         diagnostics.last_shape = tensor_shape(tensor);
         diagnostics.expected_tokens = state.n_tokens;
-        if (tensor->ne[0] != state.n_embd || tensor->ne[1] != state.n_tokens) {
+        if (tensor->ne[0] != state.n_embd || tensor->ne[1] <= 0 || tensor->ne[1] > state.n_tokens) {
             ++diagnostics.shape_mismatches;
             diagnostics.last_mismatch = diagnostics.last_name + " shape=" + diagnostics.last_shape +
                 " expected ne[0]=" + std::to_string(state.n_embd) +
-                " and ne[1]=" + std::to_string(state.n_tokens);
+                " and 0 < ne[1] <= prompt token count " + std::to_string(state.n_tokens);
             return false;
         }
         ++diagnostics.shape_matches;
@@ -145,7 +150,7 @@ bool direction_eval_callback(ggml_tensor * tensor, bool ask, void * userdata) {
     ++diagnostics.eval_attempts;
     std::vector<float> values;
     std::string read_error;
-    if (!read_tensor_row(tensor, state.n_tokens - 1, values, read_error)) {
+    if (!read_tensor_row(tensor, tensor->ne[1] - 1, values, read_error)) {
         ++diagnostics.read_failures;
         diagnostics.last_read_error = diagnostics.last_name + ": " + read_error;
         return true;
@@ -190,11 +195,13 @@ bool ara_eval_callback(ggml_tensor * tensor, bool ask, void * userdata) {
     if (ask) ++diagnostics.mul_mat_nodes;
     if (!wanted) return false;
     if (ask) {
-        if (tensor->ne[1] != state.n_tokens || tensor->src[1]->ne[1] != state.n_tokens) {
+        const int64_t output_rows = tensor->ne[1];
+        const int64_t input_rows = tensor->src[1]->ne[1];
+        if (output_rows <= 0 || output_rows > state.n_tokens || input_rows != output_rows) {
             ++diagnostics.shape_mismatches;
             diagnostics.last_mismatch = std::string(source_name) + " output shape=" + tensor_shape(tensor) +
                 " input shape=" + tensor_shape(tensor->src[1]) +
-                " expected ne[1]=" + std::to_string(state.n_tokens) + " for both";
+                " expected matching positive ne[1] values not exceeding prompt token count " + std::to_string(state.n_tokens);
             return false;
         }
         ++diagnostics.shape_matches;
@@ -204,8 +211,8 @@ bool ara_eval_callback(ggml_tensor * tensor, bool ask, void * userdata) {
     ++diagnostics.eval_attempts;
     heretic_module_observation observation;
     std::string input_error, output_error;
-    const bool input_ok = read_tensor_row(tensor->src[1], state.n_tokens - 1, observation.input, input_error);
-    const bool output_ok = read_tensor_row(tensor, state.n_tokens - 1, observation.output, output_error);
+    const bool input_ok = read_tensor_row(tensor->src[1], tensor->src[1]->ne[1] - 1, observation.input, input_error);
+    const bool output_ok = read_tensor_row(tensor, tensor->ne[1] - 1, observation.output, output_error);
     if (!input_ok || !output_ok) {
         if (!input_ok) {
             ++diagnostics.input_read_failures;
@@ -366,7 +373,7 @@ bool heretic_capture_module_io(
             std::to_string(capture.wanted.size()) + "): " +
             ara_group_diagnostics("bad prompts", capture.target_diagnostics) + "\n  " +
             ara_group_diagnostics("good prompts", capture.control_diagnostics) +
-            "\n  required: a GGML_OP_MUL_MAT whose src[0] name exactly matches a target weight and whose output/input ne[1] both equal the prompt token count";
+            "\n  required: a GGML_OP_MUL_MAT whose src[0] name exactly matches a target weight and whose input/output have the same positive row count not exceeding the prompt token count";
         size_t shown = 0;
         for (const auto & item : capture.wanted) {
             if (shown == 8) break;
