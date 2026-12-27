@@ -56,7 +56,6 @@ void qlora_collect_save_result(qlora_training_state & state, bool wait) {
     if (job->snapshot_saved) {
         state.cached_adapter_step = job->step;
         state.cached_adapter_path = job->snapshot_path;
-        LOG_INF("saved snapshot (optimizer step %ld)\n", static_cast<long>(job->step));
     }
     if (job->checkpoint_saved) {
         state.last_checkpoint_step = job->step;
@@ -64,27 +63,10 @@ void qlora_collect_save_result(qlora_training_state & state, bool wait) {
         state.last_checkpoint_next_window = job->next_window;
         state.cached_adapter_step = job->step;
         state.cached_adapter_path = qlora_checkpoint_path(state.output_root, job->step) / "adapter.gguf";
-        if (job->has_training_progress) {
-            const std::string loss_text = format_four_significant_digits(job->progress_loss);
-            const std::string average_loss_text = format_four_significant_digits(job->progress_average_loss);
-            int64_t elapsed_h = 0;
-            int64_t elapsed_m = 0;
-            int64_t elapsed_s = 0;
-            split_progress_time(job->progress_elapsed_us, elapsed_h, elapsed_m, elapsed_s);
-            LOG_INF("saved resumable checkpoint (optimizer step %ld, loss=%s avg=%s "
-                    "elapsed=%02" PRId64 ":%02" PRId64 ":%02" PRId64 ")\n",
-                    static_cast<long>(job->step), loss_text.c_str(), average_loss_text.c_str(),
-                    elapsed_h, elapsed_m, elapsed_s);
-        } else {
-            LOG_INF("saved resumable checkpoint (optimizer step %ld)\n", static_cast<long>(job->step));
-        }
     }
     if (job->final_adapter_saved) {
         state.cached_adapter_step = job->step;
         state.cached_adapter_path = job->final_adapter_path;
-    }
-    if (!result.success) {
-        LOG_ERR("asynchronous save failed: %s; training will continue\n", result.error.c_str());
     }
 }
 
@@ -241,7 +223,37 @@ bool qlora_submit_save_job(qlora_training_state & state, std::shared_ptr<qlora_s
         qlora_collect_save_result(state, true);
         if (state.abort_requested) return false;
         if (!state.worker || !state.worker->submit([job](std::string & error) {
-                return write_qlora_save_job(job, error);
+                bool success = false;
+                try {
+                    success = write_qlora_save_job(job, error);
+                } catch (const std::exception & ex) {
+                    error = ex.what();
+                } catch (...) {
+                    error = "unknown exception while writing save job";
+                }
+                if (job->snapshot_saved) {
+                    LOG_INF("saved snapshot (optimizer step %ld)\n", static_cast<long>(job->step));
+                }
+                if (job->checkpoint_saved) {
+                    if (job->has_training_progress) {
+                        const std::string loss_text = format_four_significant_digits(job->progress_loss);
+                        const std::string average_loss_text = format_four_significant_digits(job->progress_average_loss);
+                        int64_t elapsed_h = 0;
+                        int64_t elapsed_m = 0;
+                        int64_t elapsed_s = 0;
+                        split_progress_time(job->progress_elapsed_us, elapsed_h, elapsed_m, elapsed_s);
+                        LOG_INF("saved resumable checkpoint (optimizer step %ld, loss=%s avg=%s "
+                                "elapsed=%02" PRId64 ":%02" PRId64 ":%02" PRId64 ")\n",
+                                static_cast<long>(job->step), loss_text.c_str(), average_loss_text.c_str(),
+                                elapsed_h, elapsed_m, elapsed_s);
+                    } else {
+                        LOG_INF("saved resumable checkpoint (optimizer step %ld)\n", static_cast<long>(job->step));
+                    }
+                }
+                if (!success) {
+                    LOG_ERR("asynchronous save failed: %s; training will continue\n", error.c_str());
+                }
+                return success;
             })) {
             LOG_ERR("%s: could not submit asynchronous save job\n", __func__);
             return false;
