@@ -89,7 +89,6 @@ void ggml_compute_forward_sleep(const struct ggml_compute_params * params, struc
 void ggml_compute_forward_flash_attn_ext(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_flash_attn_back(
         const struct ggml_compute_params * params,
-        const bool masked,
         struct ggml_tensor * dst);
 void ggml_compute_forward_ssm_conv(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_ssm_scan(const struct ggml_compute_params * params, struct ggml_tensor * dst);
@@ -119,6 +118,15 @@ void ggml_compute_forward_opt_step_adamw(const struct ggml_compute_params * para
 void ggml_compute_forward_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_fwht(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_opt_step_sgd(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+
+void ggml_compute_forward_out_prod_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_mul_mat_id_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_gated_delta_net_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_cross_entropy_loss_sparse(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_cross_entropy_loss_sparse_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_fused_linear_cross_entropy(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_fused_linear_cross_entropy_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+size_t ggml_flash_attn_back_work_per_thread(const struct ggml_tensor * dst);
 #ifdef __cplusplus
 }
 #endif

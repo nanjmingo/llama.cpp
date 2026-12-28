@@ -28,3 +28,5 @@ void ggml_cuda_launch_mm_ids_helper(
         const int si1, const int sis1, const bool write_inverse,
         void * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, const ggml_type type_dst,
         cudaStream_t stream);
+
+void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
