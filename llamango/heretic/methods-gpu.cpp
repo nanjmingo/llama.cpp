@@ -116,6 +116,7 @@ struct heretic_ara_gpu_evaluator::impl {
     int64_t history_slot_value = 0;
     float h_diag_value = 1.0f;
     std::string backend_name;
+    ggml_tensor * weight = nullptr;
 
     ~impl() {
         if (candidate_allocator) ggml_gallocr_free(candidate_allocator);
@@ -250,8 +251,8 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
         return nullptr;
     }
     ggml_context * ctx = state->context;
-    ggml_tensor * weight = use_model_weight ? const_cast<ggml_tensor *>(weight_tensor)
-        : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->input_dim, state->output_dim);
+    state->weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->input_dim, state->output_dim);
+    ggml_tensor * weight = state->weight;
     ggml_tensor * input_good = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->input_dim, state->n_good);
     ggml_tensor * input_bad = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->input_dim, state->n_bad);
     ggml_tensor * reference_good = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->output_dim, state->n_good);
@@ -296,7 +297,7 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
             state->best_gradient, state->h_diag }) {
         ggml_set_input(tensor);
     }
-    if (!use_model_weight) ggml_set_input(weight);
+    ggml_set_input(weight);
     state->persistent_buffer = ggml_backend_alloc_ctx_tensors(state->context, state->backend);
     if (!state->persistent_buffer) {
         error = "failed to allocate CUDA ARA persistent GPU memory";
@@ -332,8 +333,12 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
         error = "failed to create CUDA ARA fixed-tensor graph context";
         return nullptr;
     }
-    ggml_tensor * weight_f32 = weight->type == GGML_TYPE_F32
-        ? weight : ggml_cast(precompute_context, weight, GGML_TYPE_F32);
+    ggml_tensor * source_weight = use_model_weight
+        ? const_cast<ggml_tensor *>(weight_tensor) : weight;
+    ggml_tensor * weight_f32 = source_weight->type == GGML_TYPE_F32
+        ? source_weight : ggml_cast(precompute_context, source_weight, GGML_TYPE_F32);
+    ggml_tensor * copy_weight = use_model_weight
+        ? ggml_cpy(precompute_context, weight_f32, weight) : nullptr;
     ggml_tensor * fixed_base_good = ggml_mul_mat(precompute_context, weight_f32, input_good);
     ggml_tensor * fixed_base_bad = ggml_mul_mat(precompute_context, weight_f32, input_bad);
     ggml_tensor * fixed_weight_norm = ggml_sqrt(precompute_context,
@@ -349,11 +354,15 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
     ggml_tensor * copy_bad_reference_norm = ggml_cpy(precompute_context, fixed_bad_reference_norm, reference_bad_norm);
     ggml_cgraph * precompute_graph = ggml_new_graph_custom(precompute_context, k_graph_size, true);
     if (!weight_f32 || !fixed_base_good || !fixed_base_bad || !fixed_weight_norm || !fixed_good_reference_norm ||
-        !fixed_bad_reference_norm || !copy_base_good || !copy_base_bad || !copy_weight_norm ||
+        !fixed_bad_reference_norm || (use_model_weight && !copy_weight) || !copy_base_good || !copy_base_bad || !copy_weight_norm ||
         !copy_good_reference_norm || !copy_bad_reference_norm || !precompute_graph) {
         error = "failed to construct CUDA ARA fixed-tensor graph";
         ggml_free(precompute_context);
         return nullptr;
+    }
+    if (copy_weight) {
+        ggml_set_output(copy_weight);
+        ggml_build_forward_expand(precompute_graph, copy_weight);
     }
     for (ggml_tensor * output : { copy_base_good, copy_base_bad, copy_weight_norm,
             copy_good_reference_norm, copy_bad_reference_norm }) {
@@ -410,7 +419,7 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
     if (options.preserve_row_magnitudes) {
         ggml_tensor * transposed_a = ggml_cont(eval_ctx, ggml_transpose(eval_ctx, parameters_a));
         ggml_tensor * update_t = ggml_mul_mat(eval_ctx, parameters_b, transposed_a);
-        ggml_tensor * effective_weight = ggml_add(eval_ctx, weight, ggml_transpose(eval_ctx, update_t));
+        ggml_tensor * effective_weight = ggml_add(eval_ctx, state->weight, ggml_transpose(eval_ctx, update_t));
         ggml_tensor * effective_norm = ggml_sqrt(eval_ctx, ggml_sum_rows(eval_ctx, ggml_sqr(eval_ctx, effective_weight)));
         ggml_tensor * epsilon = ggml_new_tensor_1d(eval_ctx, GGML_TYPE_F32, 1);
         if (!epsilon) {
