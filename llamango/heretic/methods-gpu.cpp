@@ -43,16 +43,6 @@ bool set_tensor(ggml_tensor * tensor, const float * values, size_t count) {
     return true;
 }
 
-ggml_backend_dev_t find_cuda_device() {
-    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-        ggml_backend_dev_t device = ggml_backend_dev_get(i);
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
-        const char * name = reg ? ggml_backend_reg_name(reg) : nullptr;
-        if (name && std::strcmp(name, "CUDA") == 0) return device;
-    }
-    return nullptr;
-}
-
 bool pack_references(
         const std::vector<heretic_module_observation> & samples,
         const std::vector<float> & bias,
@@ -192,15 +182,18 @@ const std::string & heretic_ara_gpu_evaluator::backend_name() const {
 }
 
 std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
+        const ggml_tensor * weight_tensor,
         const std::vector<float> & weights,
         const std::vector<float> & bias,
         const heretic_module_samples & data,
         const heretic_options & options,
         int32_t rank,
+        ggml_backend_dev_t device,
         std::string & error) {
-    ggml_backend_dev_t device = find_cuda_device();
-    if (!device) {
-        error = "CUDA backend is not available in this llama.cpp build";
+    ggml_backend_reg_t reg = device ? ggml_backend_dev_backend_reg(device) : nullptr;
+    const char * reg_name = reg ? ggml_backend_reg_name(reg) : nullptr;
+    if (!device || !reg_name || std::strcmp(reg_name, "CUDA") != 0) {
+        error = "ARA projection is not assigned to a CUDA device";
         return nullptr;
     }
 
@@ -211,6 +204,19 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
         return nullptr;
     }
     state->backend_name = ggml_backend_dev_name(device);
+    if (!weight_tensor || ggml_n_dims(weight_tensor) != 2 ||
+        weight_tensor->ne[0] != data.n_input || weight_tensor->ne[1] != data.n_output) {
+        error = "ARA projection weight dimensions do not match captured activations";
+        return nullptr;
+    }
+    const ggml_backend_buffer_type_t weight_buft = weight_tensor->buffer
+        ? ggml_backend_buffer_get_type(weight_tensor->buffer) : nullptr;
+    const bool use_model_weight = weight_buft && !ggml_backend_buft_is_host(weight_buft) &&
+        ggml_backend_buft_get_device(weight_buft) == device;
+    if (!use_model_weight && weights.size() != (size_t) ggml_nelements(weight_tensor)) {
+        error = "ARA projection weight is not resident on its assigned CUDA device and has no host copy";
+        return nullptr;
+    }
     state->input_dim = (int32_t) data.n_input;
     state->output_dim = (int32_t) data.n_output;
     state->rank = rank;
@@ -231,7 +237,7 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
         error = "invalid ARA observation dimensions";
         return nullptr;
     }
-    if (weights.size() != (size_t) state->input_dim * state->output_dim ||
+    if ((!use_model_weight && weights.size() != (size_t) state->input_dim * state->output_dim) ||
         bias.size() != (size_t) state->output_dim || state->n_good == 0 || state->n_bad == 0) {
         error = "invalid ARA weight or observation dimensions";
         return nullptr;
@@ -244,7 +250,8 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
         return nullptr;
     }
     ggml_context * ctx = state->context;
-    ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->input_dim, state->output_dim);
+    ggml_tensor * weight = use_model_weight ? const_cast<ggml_tensor *>(weight_tensor)
+        : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->input_dim, state->output_dim);
     ggml_tensor * input_good = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->input_dim, state->n_good);
     ggml_tensor * input_bad = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->input_dim, state->n_bad);
     ggml_tensor * reference_good = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->output_dim, state->n_good);
@@ -281,7 +288,7 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
     }
 
     ggml_set_param(state->candidate_parameters);
-    for (ggml_tensor * tensor : { weight, input_good, input_bad, reference_good, reference_bad,
+    for (ggml_tensor * tensor : { input_good, input_bad, reference_good, reference_bad,
             base_good, base_bad, weight_norm, reference_good_norm, reference_bad_norm, bias_tensor,
             state->current_parameters, state->current_gradient, state->candidate_parameters, state->direction, state->step,
             state->history_s, state->history_y, state->history_order, state->history_rho,
@@ -289,6 +296,7 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
             state->best_gradient, state->h_diag }) {
         ggml_set_input(tensor);
     }
+    if (!use_model_weight) ggml_set_input(weight);
     state->persistent_buffer = ggml_backend_alloc_ctx_tensors(state->context, state->backend);
     if (!state->persistent_buffer) {
         error = "failed to allocate CUDA ARA persistent GPU memory";
@@ -301,7 +309,8 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
     const float zero = 0.0f;
     const float one = 1.0f;
     const int64_t zero_slot = 0;
-    if (!set_tensor(weight, weights) || !set_tensor(input_good, good_inputs) || !set_tensor(input_bad, bad_inputs) ||
+    if ((!use_model_weight && !set_tensor(weight, weights)) ||
+        !set_tensor(input_good, good_inputs) || !set_tensor(input_bad, bad_inputs) ||
         !set_tensor(reference_good, good_references) || !set_tensor(reference_bad, bad_references) ||
         !set_tensor(bias_tensor, bias) ||
         !set_tensor(state->current_parameters, zeros) || !set_tensor(state->current_gradient, zeros) ||
@@ -323,10 +332,12 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
         error = "failed to create CUDA ARA fixed-tensor graph context";
         return nullptr;
     }
-    ggml_tensor * fixed_base_good = ggml_mul_mat(precompute_context, weight, input_good);
-    ggml_tensor * fixed_base_bad = ggml_mul_mat(precompute_context, weight, input_bad);
+    ggml_tensor * weight_f32 = weight->type == GGML_TYPE_F32
+        ? weight : ggml_cast(precompute_context, weight, GGML_TYPE_F32);
+    ggml_tensor * fixed_base_good = ggml_mul_mat(precompute_context, weight_f32, input_good);
+    ggml_tensor * fixed_base_bad = ggml_mul_mat(precompute_context, weight_f32, input_bad);
     ggml_tensor * fixed_weight_norm = ggml_sqrt(precompute_context,
-        ggml_sum_rows(precompute_context, ggml_sqr(precompute_context, weight)));
+        ggml_sum_rows(precompute_context, ggml_sqr(precompute_context, weight_f32)));
     ggml_tensor * fixed_good_reference_norm = ggml_sum_rows(precompute_context,
         ggml_sqr(precompute_context, reference_good));
     ggml_tensor * fixed_bad_reference_norm = ggml_sum_rows(precompute_context,
@@ -337,7 +348,7 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
     ggml_tensor * copy_good_reference_norm = ggml_cpy(precompute_context, fixed_good_reference_norm, reference_good_norm);
     ggml_tensor * copy_bad_reference_norm = ggml_cpy(precompute_context, fixed_bad_reference_norm, reference_bad_norm);
     ggml_cgraph * precompute_graph = ggml_new_graph_custom(precompute_context, k_graph_size, true);
-    if (!fixed_base_good || !fixed_base_bad || !fixed_weight_norm || !fixed_good_reference_norm ||
+    if (!weight_f32 || !fixed_base_good || !fixed_base_bad || !fixed_weight_norm || !fixed_good_reference_norm ||
         !fixed_bad_reference_norm || !copy_base_good || !copy_base_bad || !copy_weight_norm ||
         !copy_good_reference_norm || !copy_bad_reference_norm || !precompute_graph) {
         error = "failed to construct CUDA ARA fixed-tensor graph";

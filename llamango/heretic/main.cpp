@@ -228,6 +228,9 @@ int main(int argc, char ** argv) {
         if (!common_params_parse((int) common_argv.size(), common_argv.data(), params, LLAMA_EXAMPLE_FINETUNE, usage)) {
             return 1;
         }
+        if (options.method == "ara" && params.split_mode != LLAMA_SPLIT_MODE_LAYER) {
+            throw std::runtime_error("ARA currently supports --split-mode layer only");
+        }
         options.n_threads = params.cpuparams.n_threads > 0 ? params.cpuparams.n_threads : common_cpu_get_num_math();
         if (params.model.path.empty()) throw std::runtime_error("--model is required");
         // Prompts are evaluated as one batch so the eval callback sees the final

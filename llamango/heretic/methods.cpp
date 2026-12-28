@@ -23,6 +23,11 @@
 #include <random>
 #include <stdexcept>
 #include <unordered_map>
+#ifdef HERETIC_USE_CUDA
+#include <atomic>
+#include <mutex>
+#include <thread>
+#endif
 
 namespace {
 
@@ -66,6 +71,30 @@ std::vector<tensor_entry> eligible_tensors(
     }
     return result;
 }
+
+#ifdef HERETIC_USE_CUDA
+std::vector<ggml_backend_dev_t> cuda_backend_devices() {
+    std::vector<ggml_backend_dev_t> result;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t device = ggml_backend_dev_get(i);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
+        const char * name = reg ? ggml_backend_reg_name(reg) : nullptr;
+        if (name && std::strcmp(name, "CUDA") == 0) result.push_back(device);
+    }
+    return result;
+}
+
+int32_t tensor_cuda_device_index(const ggml_tensor * tensor, const std::vector<ggml_backend_dev_t> & devices) {
+    if (!tensor || !tensor->buffer) return -1;
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(tensor->buffer);
+    if (!buft || ggml_backend_buft_is_host(buft)) return -1;
+    ggml_backend_dev_t owner = ggml_backend_buft_get_device(buft);
+    for (size_t i = 0; i < devices.size(); ++i) {
+        if (devices[i] == owner) return (int32_t) i;
+    }
+    return -1;
+}
+#endif
 
 std::vector<std::string> exact_tensor_targets(const std::vector<tensor_entry> & tensors) {
     std::vector<std::string> result;
@@ -377,14 +406,37 @@ bool optimize_ara_module(
         int32_t rank,
         ggml_tensor * lora_a,
         ggml_tensor * lora_b,
-        std::mt19937 & initializer_rng,
+        std::mt19937 initializer_rng,
+        ggml_backend_dev_t device,
         bool & backend_logged) {
     int64_t input_dim64 = 0, output_dim64 = 0;
     std::vector<float> weights;
+#ifndef HERETIC_USE_CUDA
+    (void) device;
+#else
+    (void) backend_logged;
+#endif
+#ifndef HERETIC_USE_CUDA
     if (!read_weight_matrix(weight_tensor, input_dim64, output_dim64, weights)) {
         LOG_ERR("%s: unable to decode weight tensor %s\n", __func__, name.c_str());
         return false;
     }
+#else
+    if (!weight_tensor || ggml_n_dims(weight_tensor) != 2) {
+        LOG_ERR("%s: invalid weight tensor %s\n", __func__, name.c_str());
+        return false;
+    }
+    input_dim64 = weight_tensor->ne[0];
+    output_dim64 = weight_tensor->ne[1];
+    const ggml_backend_buffer_type_t weight_buft = weight_tensor->buffer
+        ? ggml_backend_buffer_get_type(weight_tensor->buffer) : nullptr;
+    const bool weight_on_device = weight_buft && !ggml_backend_buft_is_host(weight_buft) &&
+        ggml_backend_buft_get_device(weight_buft) == device;
+    if (!weight_on_device && !read_weight_matrix(weight_tensor, input_dim64, output_dim64, weights)) {
+        LOG_ERR("%s: unable to decode weight tensor %s\n", __func__, name.c_str());
+        return false;
+    }
+#endif
     const int32_t input_dim = (int32_t) input_dim64;
     const int32_t output_dim = (int32_t) output_dim64;
     if (data.n_input != input_dim || data.n_output != output_dim || data.good.empty() || data.bad.empty()) {
@@ -440,22 +492,19 @@ bool optimize_ara_module(
     };
 #endif
 
-    // PEFT's kaiming_uniform_(a=sqrt(5)) is uniform in this interval.
-    // Keep one generator for the whole ARA run, as Heretic does for all modules.
-    std::vector<float> initial_a((size_t) rank * input_dim);
-    std::vector<float> parameters(initial_a.size() + (size_t) output_dim * rank, 0.0f);
+    const size_t n_a = (size_t) rank * input_dim;
+    const size_t n_b = (size_t) output_dim * rank;
+    const size_t n_parameters = n_a + n_b;
+    std::vector<float> initial_a(n_a);
+    std::vector<float> parameters(n_parameters, 0.0f);
     const float init_bound = 1.0f / std::sqrt((float) input_dim);
     std::uniform_real_distribution<float> init(-init_bound, init_bound);
     for (float & value : initial_a) value = init(initializer_rng);
     std::copy(initial_a.begin(), initial_a.end(), parameters.begin());
-
-    const size_t n_a = (size_t) rank * input_dim;
-    const size_t n_b = (size_t) output_dim * rank;
-    const size_t n_parameters = n_a + n_b;
 #ifdef HERETIC_USE_CUDA
     std::string gpu_error;
     std::unique_ptr<heretic_ara_gpu_evaluator> gpu_evaluator =
-        heretic_ara_gpu_evaluator::create(weights, bias, data, options, rank, gpu_error);
+        heretic_ara_gpu_evaluator::create(weight_tensor, weights, bias, data, options, rank, device, gpu_error);
     if (!gpu_evaluator) {
         LOG_ERR("%s: CUDA ARA optimizer initialization failed: %s\n", __func__, gpu_error.c_str());
         return false;
@@ -608,13 +657,6 @@ bool optimize_ara_module(
         LOG_ERR("%s: CUDA ARA objective evaluation failed\n", __func__);
         return false;
     }
-    if (!backend_logged) {
-        const std::string backend_name = gpu_evaluator->backend_name();
-        LOG_INF("ARA optimizer backend: %s\n", backend_name.c_str());
-        common_log_flush(common_log_main());
-        backend_logged = true;
-    }
-
     uint64_t total_iterations = 0;
     const double c1 = 1e-4;
     const double c2 = 0.9;
@@ -1150,18 +1192,92 @@ bool heretic_run_ara(
     if (adapters.refs.empty()) return false;
 
     std::mt19937 ara_initializer_rng(42);
+    std::vector<std::mt19937> initializer_states(train_tensors.size());
+    for (size_t i = 0; i < train_tensors.size(); ++i) {
+        const int32_t input_dim = (int32_t) train_tensors[i].second->ne[0];
+        const float init_bound = 1.0f / std::sqrt((float) input_dim);
+        std::uniform_real_distribution<float> init(-init_bound, init_bound);
+        initializer_states[i] = ara_initializer_rng;
+        for (size_t j = 0; j < (size_t) rank * input_dim; ++j) init(ara_initializer_rng);
+    }
+
     size_t updated = 0;
+#ifdef HERETIC_USE_CUDA
+    const std::vector<ggml_backend_dev_t> devices = cuda_backend_devices();
+    if (devices.empty()) {
+        LOG_ERR("%s: CUDA backend is not available in this llama.cpp build\n", __func__);
+        return false;
+    }
+    std::vector<std::vector<size_t>> device_jobs(devices.size());
+    std::vector<size_t> device_load(devices.size(), 0);
+    for (size_t i = 0; i < train_tensors.size(); ++i) {
+        const ggml_tensor * tensor = train_tensors[i].second;
+        int32_t device_index = tensor_cuda_device_index(tensor, devices);
+        if (device_index < 0) {
+            device_index = (int32_t) std::distance(device_load.begin(),
+                std::min_element(device_load.begin(), device_load.end()));
+        }
+        device_jobs[(size_t) device_index].push_back(i);
+        device_load[(size_t) device_index] += (size_t) ggml_nelements(tensor);
+    }
+
+    std::string backend_list;
+    for (size_t i = 0; i < devices.size(); ++i) {
+        if (device_jobs[i].empty()) continue;
+        if (!backend_list.empty()) backend_list += ", ";
+        backend_list += ggml_backend_dev_name(devices[i]);
+    }
+    LOG_INF("ARA optimizer backends: %s\n", backend_list.c_str());
+    common_log_flush(common_log_main());
+
+    std::atomic<bool> optimization_ok{ true };
+    std::atomic<size_t> completed{ 0 };
+    std::mutex result_mutex;
+    std::mutex log_mutex;
+    std::string first_failed_projection;
+    std::vector<std::thread> workers;
+    for (size_t device_index = 0; device_index < devices.size(); ++device_index) {
+        if (device_jobs[device_index].empty()) continue;
+        workers.emplace_back([&, device_index]() {
+            bool unused_backend_logged = false;
+            for (size_t job_index : device_jobs[device_index]) {
+                if (!optimization_ok.load()) break;
+                const auto & item = train_tensors[job_index];
+                const auto ref = adapters.refs.find(item.first);
+                if (ref == adapters.refs.end() || !optimize_ara_module(
+                        item.first, item.second, model_tensors, capture.modules.at(item.first),
+                        options, rank, ref->second.first, ref->second.second,
+                        initializer_states[job_index], devices[device_index], unused_backend_logged)) {
+                    {
+                        std::lock_guard<std::mutex> lock(result_mutex);
+                        if (first_failed_projection.empty()) first_failed_projection = item.first;
+                    }
+                    optimization_ok.store(false);
+                    break;
+                }
+                std::lock_guard<std::mutex> lock(log_mutex);
+                const size_t count = completed.fetch_add(1) + 1;
+                LOG_INF("ARA: optimized projection %zu/%zu (%s)\n", count, train_tensors.size(), item.first.c_str());
+                common_log_flush(common_log_main());
+            }
+        });
+    }
+    for (std::thread & worker : workers) worker.join();
+    if (!optimization_ok.load()) {
+        LOG_ERR("%s: ARA optimization failed for %s\n", __func__, first_failed_projection.c_str());
+        return false;
+    }
+    updated = completed.load();
+#else
     bool backend_logged = false;
-    for (const auto & item : train_tensors) {
-        const int32_t layer = tensor_layer(item.first);
-        if (layer < options.start_layer || layer >= end_layer) continue;
+    for (size_t i = 0; i < train_tensors.size(); ++i) {
+        const auto & item = train_tensors[i];
         const auto ref = adapters.refs.find(item.first);
         if (ref == adapters.refs.end()) continue;
-        const bool ok = optimize_ara_module(item.first, item.second, model_tensors,
-                                            capture.modules.at(item.first), options, rank,
-                                            ref->second.first, ref->second.second, ara_initializer_rng,
-                                            backend_logged);
-        if (!ok) {
+        if (!optimize_ara_module(item.first, item.second, model_tensors,
+                                 capture.modules.at(item.first), options, rank,
+                                 ref->second.first, ref->second.second,
+                                 initializer_states[i], nullptr, backend_logged)) {
             LOG_ERR("%s: ARA optimization failed for %s\n", __func__, item.first.c_str());
             return false;
         }
@@ -1169,6 +1285,7 @@ bool heretic_run_ara(
         LOG_INF("ARA: optimized projection %zu/%zu (%s)\n", updated, train_tensors.size(), item.first.c_str());
         common_log_flush(common_log_main());
     }
+#endif
     if (updated == 0) return false;
     LOG_INF("%s: prepared ARA LoRA for %zu projection tensors (rank=%d, steps=%d)\n",
             __func__, updated, rank, options.ara_steps);

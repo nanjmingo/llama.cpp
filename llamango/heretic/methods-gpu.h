@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "ggml-backend.h"
+
 struct heretic_options;
 struct heretic_module_samples;
 
@@ -22,11 +24,13 @@ public:
     const std::string & backend_name() const;
 
     static std::unique_ptr<heretic_ara_gpu_evaluator> create(
+        const ggml_tensor * weight_tensor,
         const std::vector<float> & weights,
         const std::vector<float> & bias,
         const heretic_module_samples & data,
         const heretic_options & options,
         int32_t rank,
+        ggml_backend_dev_t device,
         std::string & error);
 
 private:
