@@ -11,7 +11,14 @@ struct heretic_module_samples;
 class heretic_ara_gpu_evaluator {
 public:
     ~heretic_ara_gpu_evaluator();
-    bool evaluate(const std::vector<float> & parameters, double & loss, std::vector<float> & gradient);
+    bool initialize(const std::vector<float> & parameters, double & loss, double & gradient_l1);
+    bool compute_direction(double & directional_derivative, double & direction_l1);
+    bool evaluate_step(double step, double & loss, double & directional_derivative, double & gradient_l1);
+    void save_best();
+    void restore_best();
+    bool accept_candidate();
+    void reset_history();
+    bool get_parameters(std::vector<float> & parameters);
     const std::string & backend_name() const;
 
     static std::unique_ptr<heretic_ara_gpu_evaluator> create(

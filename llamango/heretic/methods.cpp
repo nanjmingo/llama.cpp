@@ -601,16 +601,193 @@ bool optimize_ara_module(
     };
 #endif
 
-    bool evaluation_failed = false;
 #ifdef HERETIC_USE_CUDA
-    auto evaluate = [&](const std::vector<float> & x, double & loss, std::vector<float> & gradient) {
-        if (!gpu_evaluator->evaluate(x, loss, gradient)) {
-            evaluation_failed = true;
+    double current_loss = 0.0;
+    double current_gradient_l1 = 0.0;
+    if (!gpu_evaluator->initialize(parameters, current_loss, current_gradient_l1)) {
+        LOG_ERR("%s: CUDA ARA objective evaluation failed\n", __func__);
+        return false;
+    }
+    if (!backend_logged) {
+        const std::string backend_name = gpu_evaluator->backend_name();
+        LOG_INF("ARA optimizer backend: %s\n", backend_name.c_str());
+        common_log_flush(common_log_main());
+        backend_logged = true;
+    }
+
+    uint64_t total_iterations = 0;
+    const double c1 = 1e-4;
+    const double c2 = 0.9;
+    const int32_t max_line_search = 25;
+    bool evaluation_failed = false;
+
+    auto line_search = [&](double f0,
+                           double directional_derivative,
+                           double initial_step,
+                           int32_t & function_evaluations,
+                           int32_t max_evaluations,
+                           double & accepted_loss,
+                           double & accepted_step,
+                           double & accepted_gradient_l1,
+                           bool & accepted_best) {
+        bool have_armijo = false;
+        double best_loss = std::numeric_limits<double>::infinity();
+        double best_step = 0.0;
+        double best_gradient_l1 = 0.0;
+        auto evaluate_step = [&](double step, double & value, double & derivative, double & gradient_l1) {
+            if (function_evaluations >= max_evaluations) return false;
+            ++function_evaluations;
+            if (!gpu_evaluator->evaluate_step(step, value, derivative, gradient_l1)) {
+                evaluation_failed = true;
+                return false;
+            }
+            return true;
+        };
+        auto remember_armijo = [&](double step, double value, double gradient_l1) {
+            if (value <= f0 + c1 * step * directional_derivative && value < best_loss) {
+                have_armijo = true;
+                best_loss = value;
+                best_step = step;
+                best_gradient_l1 = gradient_l1;
+                gpu_evaluator->save_best();
+            }
+        };
+        auto zoom = [&](double low, double high, double low_loss) {
+            for (int32_t iteration = 0; iteration < max_line_search; ++iteration) {
+                const double step = 0.5 * (low + high);
+                double value = 0.0;
+                double derivative = 0.0;
+                double gradient_l1 = 0.0;
+                if (!evaluate_step(step, value, derivative, gradient_l1)) return false;
+                remember_armijo(step, value, gradient_l1);
+                if (value > f0 + c1 * step * directional_derivative || value >= low_loss) {
+                    high = step;
+                } else {
+                    if (std::abs(derivative) <= -c2 * directional_derivative) {
+                        accepted_loss = value;
+                        accepted_step = step;
+                        accepted_gradient_l1 = gradient_l1;
+                        accepted_best = false;
+                        return true;
+                    }
+                    if (derivative * (high - low) >= 0.0) high = low;
+                    low = step;
+                    low_loss = value;
+                }
+                if (std::abs(high - low) <= 1e-14 * std::max(1.0, std::abs(low))) break;
+            }
             return false;
+        };
+
+        double previous_step = 0.0;
+        double previous_loss = f0;
+        double step = initial_step;
+        for (int32_t iteration = 0; iteration < max_line_search; ++iteration) {
+            double value = 0.0;
+            double derivative = 0.0;
+            double gradient_l1 = 0.0;
+            if (!evaluate_step(step, value, derivative, gradient_l1)) break;
+            remember_armijo(step, value, gradient_l1);
+            if (value > f0 + c1 * step * directional_derivative ||
+                (iteration > 0 && value >= previous_loss)) {
+                if (zoom(previous_step, step, previous_loss)) return true;
+                break;
+            }
+            if (std::abs(derivative) <= -c2 * directional_derivative) {
+                accepted_loss = value;
+                accepted_step = step;
+                accepted_gradient_l1 = gradient_l1;
+                accepted_best = false;
+                return true;
+            }
+            if (derivative >= 0.0) {
+                if (zoom(step, previous_step, value)) return true;
+                break;
+            }
+            previous_step = step;
+            previous_loss = value;
+            step = std::min(step * 2.0, 1e6);
         }
-        return true;
+        if (have_armijo) {
+            accepted_loss = best_loss;
+            accepted_step = best_step;
+            accepted_gradient_l1 = best_gradient_l1;
+            accepted_best = true;
+            return true;
+        }
+        return false;
     };
+
+    bool converged = false;
+    for (int32_t outer_step = 0; outer_step < options.ara_steps && !converged; ++outer_step) {
+        int32_t function_evaluations = 1;
+        const int32_t max_evaluations = (options.ara_max_iter * 5 + 3) / 4;
+        for (int32_t iteration = 0; iteration < options.ara_max_iter; ++iteration) {
+            if (current_gradient_l1 <= 1e-7) {
+                converged = true;
+                break;
+            }
+
+            double directional_derivative = 0.0;
+            double direction_l1 = 0.0;
+            if (!gpu_evaluator->compute_direction(directional_derivative, direction_l1)) {
+                LOG_ERR("%s: CUDA ARA L-BFGS direction calculation failed\n", __func__);
+                return false;
+            }
+            if (!(directional_derivative < -1e-12) || !std::isfinite(directional_derivative)) {
+                gpu_evaluator->reset_history();
+                if (!gpu_evaluator->compute_direction(directional_derivative, direction_l1)) {
+                    LOG_ERR("%s: CUDA ARA steepest-descent direction calculation failed\n", __func__);
+                    return false;
+                }
+            }
+
+            double step = options.learning_rate;
+            if (total_iterations == 0 && current_gradient_l1 > 0.0) {
+                step *= std::min(1.0, 1.0 / current_gradient_l1);
+            }
+
+            double next_loss = 0.0;
+            double accepted_step = 0.0;
+            double accepted_gradient_l1 = 0.0;
+            bool accepted_best = false;
+            evaluation_failed = false;
+            if (!line_search(current_loss, directional_derivative, step,
+                             function_evaluations, max_evaluations,
+                             next_loss, accepted_step, accepted_gradient_l1, accepted_best)) {
+                if (evaluation_failed) {
+                    LOG_ERR("%s: CUDA ARA objective evaluation failed during line search\n", __func__);
+                    return false;
+                }
+                converged = true;
+                break;
+            }
+            if (accepted_best) gpu_evaluator->restore_best();
+            if (!gpu_evaluator->accept_candidate()) {
+                LOG_ERR("%s: CUDA ARA L-BFGS state update failed\n", __func__);
+                return false;
+            }
+
+            const double previous_loss = current_loss;
+            current_loss = next_loss;
+            current_gradient_l1 = accepted_gradient_l1;
+            ++total_iterations;
+
+            if (current_gradient_l1 <= 1e-7 ||
+                std::abs(previous_loss - current_loss) < 1e-9 ||
+                accepted_step * direction_l1 < 1e-9) {
+                converged = true;
+                break;
+            }
+            if (function_evaluations >= max_evaluations) break;
+        }
+    }
+    if (!gpu_evaluator->get_parameters(parameters)) {
+        LOG_ERR("%s: failed to retrieve final CUDA ARA parameters\n", __func__);
+        return false;
+    }
 #else
+    bool evaluation_failed = false;
     auto evaluate = [&](const std::vector<float> & x, double & loss, std::vector<float> & gradient) {
         if (!cpu_prepared && !prepare_cpu()) {
             evaluation_failed = true;
@@ -622,7 +799,6 @@ bool optimize_ara_module(
         }
         return true;
     };
-#endif
 
     heretic_detail::parallel_executor executor(n_parameters, options.n_threads);
     auto dot = [&](const std::vector<float> & a, const std::vector<float> & b) {
@@ -636,26 +812,16 @@ bool optimize_ara_module(
     double current_loss = 0.0;
     std::vector<float> current_gradient;
     if (!evaluate(parameters, current_loss, current_gradient)) {
-#ifdef HERETIC_USE_CUDA
-        LOG_ERR("%s: CUDA ARA objective evaluation failed\n", __func__);
-#else
         LOG_ERR("%s: CPU ARA objective evaluation failed\n", __func__);
-#endif
         return false;
     }
     if (!backend_logged) {
-#ifdef HERETIC_USE_CUDA
-        const std::string backend_name = gpu_evaluator->backend_name();
-#else
         const std::string backend_name = "CPU";
-#endif
         LOG_INF("ARA optimizer backend: %s\n", backend_name.c_str());
         common_log_flush(common_log_main());
         backend_logged = true;
     }
 
-    // L-BFGS with a strong-Wolfe-style line search, matching the optimizer family
-    // and settings used by Heretic (PyTorch LBFGS, line_search_fn="strong_wolfe").
     std::vector<std::vector<float>> history_s;
     std::vector<std::vector<float>> history_y;
     std::vector<double> history_rho;
@@ -767,7 +933,6 @@ bool optimize_ara_module(
 
     bool converged = false;
     for (int32_t outer_step = 0; outer_step < options.ara_steps && !converged; ++outer_step) {
-        // PyTorch LBFGS defaults to max_eval = ceil(1.25 * max_iter) per step.
         int32_t function_evaluations = 1;
         const int32_t max_evaluations = (options.ara_max_iter * 5 + 3) / 4;
         for (int32_t iteration = 0; iteration < options.ara_max_iter; ++iteration) {
@@ -829,7 +994,7 @@ bool optimize_ara_module(
                              directional_derivative, step, function_evaluations, max_evaluations,
                              next_parameters, next_loss, next_gradient, accepted_step)) {
                 if (evaluation_failed) {
-                    LOG_ERR("%s: ARA objective evaluation failed during line search\n", __func__);
+                    LOG_ERR("%s: CPU ARA objective evaluation failed during line search\n", __func__);
                     return false;
                 }
                 converged = true;
@@ -868,6 +1033,7 @@ bool optimize_ara_module(
             if (function_evaluations >= max_evaluations) break;
         }
     }
+#endif
 
     std::vector<float> final_a(parameters.begin(), parameters.begin() + n_a);
     std::vector<float> final_b(parameters.begin() + n_a, parameters.end());
