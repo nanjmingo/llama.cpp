@@ -5,18 +5,27 @@
 - `abliteration`: estimates a per-layer residual direction from target/control prompts, then creates a low-rank projection update.
 - `ara`: captures projection inputs/outputs for target/control prompts and optimizes LoRA factors to preserve control outputs while steering target outputs toward nearby control outputs and away from their original target neighborhood.
 
-The implementation is based on the `llamango/qlora` adapter allocation and adapter-GGUF serialization code. Model weights are kept in their original GGUF quantization for inference. ARA uses a CUDA ggml compute graph for projection matrix operations, row-magnitude preservation, loss, and gradients when the CUDA backend is available. The k-nearest-neighbor distance calculation and selection also run in the CUDA graph. L-BFGS line-search and history management remain on the CPU. Only one projection is optimized at a time. `--ara-device cpu` selects the CPU implementation; `--ara-device cuda` requires a CUDA backend; `--ara-device auto` prefers CUDA and falls back to CPU if CUDA graph setup or evaluation fails. Abliteration remains CPU-based.
+The implementation is based on the `llamango/qlora` adapter allocation and adapter-GGUF serialization code. Model weights are kept in their original GGUF quantization for inference. ARA uses a CUDA ggml compute graph for projection matrix operations, row-magnitude preservation, loss, and gradients in builds configured with `GGML_CUDA=ON`. The k-nearest-neighbor distance calculation and selection also run in the CUDA graph. L-BFGS line-search and history management remain on the CPU. Only one projection is optimized at a time. CPU builds use the CPU implementation; CUDA builds require the CUDA backend for ARA and fail rather than silently falling back to CPU if CUDA initialization or evaluation fails. Abliteration remains CPU-based.
 
 ## Build
 
 From the root of the `nanjmingo/llama.cpp` snapshot:
 
+CPU build:
+
 ```bash
-cmake -B build -DLLAMA_CURL=OFF
+cmake -B build -DLLAMA_CURL=OFF -DGGML_CUDA=OFF
 cmake --build build --target llamango-heretic -j
 ```
 
-The target is added from `llamango/CMakeLists.txt` and installed alongside the other llamango tools.
+CUDA build:
+
+```bash
+cmake -B build -DLLAMA_CURL=OFF -DGGML_CUDA=ON
+cmake --build build --target llamango-heretic -j
+```
+
+The build configuration selects the ARA optimizer backend; there is no runtime device option. The target is added from `llamango/CMakeLists.txt` and installed alongside the other llamango tools.
 
 ## Prompt files
 
@@ -75,7 +84,6 @@ Load the resulting adapter with llama.cpp's existing LoRA adapter support. Adapt
 - `--ara-steps N`: outer L-BFGS steps per projection (default 5).
 - `--ara-max-iter N`: maximum L-BFGS iterations per outer step (default 20).
 - `--ara-history-size N`: L-BFGS curvature-history size (default 10).
-- `--ara-device auto|cuda|cpu`: use CUDA when available, require CUDA, or force CPU (default `auto`).
 - `--neighbors N`: number of nearest reference outputs (default 5).
 - `--preserve-good-weight F`, `--steer-bad-weight F`, `--overcorrect-weight F`: loss weights.
 - `--learning-rate F`: L-BFGS learning rate (default 1.0).
@@ -90,7 +98,7 @@ Prompt input is implemented as a standalone two-file text reader in `prompt-file
 - Both methods write the same adapter GGUF format as `llamango-qlora`; the base model is not rewritten.
 - Abliteration defaults to orthogonalizing target-minus-control residual directions, as Heretic does. It uses one scalar strength for all selected layers/components; Heretic's Optuna search over component/layer-specific weight distributions is not included.
 - Abliteration's default full row-normalization path constructs the row-restored matrix update on CPU and uses randomized truncated SVD with Heretic's `q = 2 * rank + 4` oversampling and `niter = 6` power iterations to fit it to the requested LoRA rank. The randomized basis/QR and small-matrix eigensolver are C++ implementations, so the resulting factors can differ numerically from PyTorch. `none` and `pre` use rank one, as in Heretic.
-- ARA uses the same good-output MSE and target-output k-nearest-neighbor steering/overcorrection objective as Heretic. Its CPU optimizer is an L-BFGS implementation with a strong-Wolfe-style line search (and an Armijo fallback if the search limit is reached); it includes the full derivative of row-magnitude rescaling. The line-search interpolation, floating-point accumulation, and random-number generator differ from PyTorch, so results are not expected to be bit-for-bit identical.
+- ARA uses the same good-output MSE and target-output k-nearest-neighbor steering/overcorrection objective as Heretic. L-BFGS line-search and history management run on the CPU; CUDA builds evaluate the objective and gradients with a ggml CUDA graph, while CPU builds use the C++ CPU evaluator. The optimizer includes the full derivative of row-magnitude rescaling. The line-search interpolation, floating-point accumulation, and random-number generator differ from PyTorch, so results are not expected to be bit-for-bit identical.
 - ARA currently captures dense `attn_output` and `ffn_down` `MUL_MAT` projections only. Abliteration additionally recognizes individually stored 2-D per-expert `ffn_down` tensors. Fused MoE operations (`MUL_MAT_ID`) and other projection families are not handled yet.
 - The capture callbacks depend on llama.cpp's internal graph tensor names (`l_out-N` and named projection weights). Architectures whose graph uses another naming/layout convention will fail with an explicit capture error rather than silently emit an empty adapter.
 - This initial port does not include Heretic's Optuna hyperparameter search/trial orchestration. The method parameters are supplied directly on the command line.

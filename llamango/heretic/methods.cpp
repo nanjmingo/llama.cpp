@@ -1,5 +1,7 @@
 #include "methods.h"
+#ifdef HERETIC_USE_CUDA
 #include "methods-gpu.h"
+#endif
 
 #include "capture.h"
 #include "common.h"
@@ -375,8 +377,7 @@ bool optimize_ara_module(
         ggml_tensor * lora_a,
         ggml_tensor * lora_b,
         std::mt19937 & initializer_rng,
-        bool & backend_logged,
-        bool & fallback_logged) {
+        bool & backend_logged) {
     int64_t input_dim64 = 0, output_dim64 = 0;
     std::vector<float> weights;
     if (!read_weight_matrix(weight_tensor, input_dim64, output_dim64, weights)) {
@@ -391,6 +392,7 @@ bool optimize_ara_module(
     }
 
     const std::vector<float> bias = read_bias_for_weight(name, all_model_tensors, output_dim);
+#ifndef HERETIC_USE_CUDA
     const size_t n_good = data.good.size();
     const size_t n_bad = data.bad.size();
     std::vector<std::vector<float>> good_base;
@@ -435,6 +437,7 @@ bool optimize_ara_module(
         cpu_prepared = true;
         return true;
     };
+#endif
 
     // PEFT's kaiming_uniform_(a=sqrt(5)) is uniform in this interval.
     // Keep one generator for the whole ARA run, as Heretic does for all modules.
@@ -448,16 +451,15 @@ bool optimize_ara_module(
     const size_t n_a = (size_t) rank * input_dim;
     const size_t n_b = (size_t) output_dim * rank;
     const size_t n_parameters = n_a + n_b;
-    std::unique_ptr<heretic_ara_gpu_evaluator> gpu_evaluator;
+#ifdef HERETIC_USE_CUDA
     std::string gpu_error;
-    if (options.ara_device != "cpu" && !(options.ara_device == "auto" && fallback_logged)) {
-        gpu_evaluator = heretic_ara_gpu_evaluator::create(weights, bias, data, options, rank, gpu_error);
-        if (!gpu_evaluator && options.ara_device == "cuda") {
-            LOG_ERR("%s: CUDA ARA optimizer is unavailable: %s\n", __func__, gpu_error.c_str());
-            return false;
-        }
+    std::unique_ptr<heretic_ara_gpu_evaluator> gpu_evaluator =
+        heretic_ara_gpu_evaluator::create(weights, bias, data, options, rank, gpu_error);
+    if (!gpu_evaluator) {
+        LOG_ERR("%s: CUDA ARA optimizer initialization failed: %s\n", __func__, gpu_error.c_str());
+        return false;
     }
-
+#else
     // Evaluate the same ARA objective as ara_loss() and its full derivative,
     // including the derivative of row-magnitude preservation.
     auto evaluate_cpu = [&](const std::vector<float> & x, double & loss, std::vector<float> & gradient) {
@@ -596,30 +598,19 @@ bool optimize_ara_module(
         }
         return true;
     };
+#endif
 
     bool evaluation_failed = false;
+#ifdef HERETIC_USE_CUDA
     auto evaluate = [&](const std::vector<float> & x, double & loss, std::vector<float> & gradient) {
-        if (gpu_evaluator) {
-            if (gpu_evaluator->evaluate(x, loss, gradient)) return true;
-            if (options.ara_device != "auto") {
-                evaluation_failed = true;
-                return false;
-            }
-            gpu_evaluator.reset();
-            gpu_error = "CUDA evaluation failed";
+        if (!gpu_evaluator->evaluate(x, loss, gradient)) {
+            evaluation_failed = true;
+            return false;
         }
-        if (options.ara_device == "auto" && !fallback_logged) {
-            if (backend_logged) {
-                LOG_WRN("ARA CUDA unavailable for a projection; continuing on CPU (%s)\n",
-                        gpu_error.empty() ? "evaluation failed" : gpu_error.c_str());
-            } else {
-                LOG_WRN("ARA optimizer backend: CPU (CUDA unavailable: %s)\n",
-                        gpu_error.empty() ? "not selected" : gpu_error.c_str());
-                backend_logged = true;
-            }
-            common_log_flush(common_log_main());
-            fallback_logged = true;
-        }
+        return true;
+    };
+#else
+    auto evaluate = [&](const std::vector<float> & x, double & loss, std::vector<float> & gradient) {
         if (!cpu_prepared && !prepare_cpu()) {
             evaluation_failed = true;
             return false;
@@ -630,6 +621,7 @@ bool optimize_ara_module(
         }
         return true;
     };
+#endif
 
     auto dot = [](const std::vector<float> & a, const std::vector<float> & b) {
         double result = 0.0;
@@ -645,12 +637,20 @@ bool optimize_ara_module(
     double current_loss = 0.0;
     std::vector<float> current_gradient;
     if (!evaluate(parameters, current_loss, current_gradient)) {
-        LOG_ERR("%s: ARA objective evaluation failed%s\n", __func__,
-                gpu_evaluator ? " on CUDA" : " on CPU");
+#ifdef HERETIC_USE_CUDA
+        LOG_ERR("%s: CUDA ARA objective evaluation failed\n", __func__);
+#else
+        LOG_ERR("%s: CPU ARA objective evaluation failed\n", __func__);
+#endif
         return false;
     }
     if (!backend_logged) {
-        LOG_INF("ARA optimizer backend: %s\n", gpu_evaluator ? gpu_evaluator->backend_name().c_str() : "CPU");
+#ifdef HERETIC_USE_CUDA
+        const std::string backend_name = gpu_evaluator->backend_name();
+#else
+        const std::string backend_name = "CPU";
+#endif
+        LOG_INF("ARA optimizer backend: %s\n", backend_name.c_str());
         common_log_flush(common_log_main());
         backend_logged = true;
     }
@@ -983,7 +983,6 @@ bool heretic_run_ara(
     std::mt19937 ara_initializer_rng(42);
     size_t updated = 0;
     bool backend_logged = false;
-    bool fallback_logged = false;
     for (const auto & item : train_tensors) {
         const int32_t layer = tensor_layer(item.first);
         if (layer < options.start_layer || layer >= end_layer) continue;
@@ -992,7 +991,7 @@ bool heretic_run_ara(
         const bool ok = optimize_ara_module(item.first, item.second, model_tensors,
                                             capture.modules.at(item.first), options, rank,
                                             ref->second.first, ref->second.second, ara_initializer_rng,
-                                            backend_logged, fallback_logged);
+                                            backend_logged);
         if (!ok) {
             LOG_ERR("%s: ARA optimization failed for %s\n", __func__, item.first.c_str());
             return false;

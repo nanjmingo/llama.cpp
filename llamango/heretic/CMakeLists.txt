@@ -7,8 +7,12 @@ add_executable(${TARGET}
     methods.cpp
     ../qlora/adapter.cpp
     ../qlora/adapter-save.cpp
-    methods-gpu.cpp
 )
+
+if (GGML_CUDA)
+    target_sources(${TARGET} PRIVATE methods-gpu.cpp)
+    target_compile_definitions(${TARGET} PRIVATE HERETIC_USE_CUDA)
+endif()
 
 target_include_directories(${TARGET} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
