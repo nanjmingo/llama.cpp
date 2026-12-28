@@ -32,6 +32,7 @@ struct heretic_options {
     bool apply_chat_template = false;
     int32_t ara_max_iter = 20;
     int32_t ara_history_size = 10;
+    std::string ara_device = "auto";
 };
 
 bool heretic_run_abliteration(

@@ -5,7 +5,7 @@
 - `abliteration`: estimates a per-layer residual direction from target/control prompts, then creates a low-rank projection update.
 - `ara`: captures projection inputs/outputs for target/control prompts and optimizes LoRA factors to preserve control outputs while steering target outputs toward nearby control outputs and away from their original target neighborhood.
 
-The implementation is based on the `llamango/qlora` adapter allocation and adapter-GGUF serialization code. Model weights are kept in their original GGUF quantization for inference. Projection matrices are decoded one at a time into host memory for editing; LoRA tensors and ARA optimizer state are also host-backed. There is no full-model FP32 copy and no GPU-resident optimizer state. GPU memory usage is therefore primarily the ordinary llama.cpp model offload plus inference context/KV-cache memory. This is intended to keep additional VRAM use low; it is not a promise of a fixed VRAM footprint.
+The implementation is based on the `llamango/qlora` adapter allocation and adapter-GGUF serialization code. Model weights are kept in their original GGUF quantization for inference. ARA uses a CUDA ggml compute graph for projection matrix operations, row-magnitude preservation, loss, and gradients when the CUDA backend is available. The k-nearest-neighbor distance calculation and selection also run in the CUDA graph. L-BFGS line-search and history management remain on the CPU. Only one projection is optimized at a time. `--ara-device cpu` selects the CPU implementation; `--ara-device cuda` requires a CUDA backend; `--ara-device auto` prefers CUDA and falls back to CPU if CUDA graph setup or evaluation fails. Abliteration remains CPU-based.
 
 ## Build
 
@@ -75,6 +75,7 @@ Load the resulting adapter with llama.cpp's existing LoRA adapter support. Adapt
 - `--ara-steps N`: outer L-BFGS steps per projection (default 5).
 - `--ara-max-iter N`: maximum L-BFGS iterations per outer step (default 20).
 - `--ara-history-size N`: L-BFGS curvature-history size (default 10).
+- `--ara-device auto|cuda|cpu`: use CUDA when available, require CUDA, or force CPU (default `auto`).
 - `--neighbors N`: number of nearest reference outputs (default 5).
 - `--preserve-good-weight F`, `--steer-bad-weight F`, `--overcorrect-weight F`: loss weights.
 - `--learning-rate F`: L-BFGS learning rate (default 1.0).

@@ -48,6 +48,7 @@ void usage(const char * argv0) {
         "  --ara-steps N                   ARA outer L-BFGS steps (default: 5)\n"
         "  --ara-max-iter N                ARA L-BFGS iterations per step (default: 20)\n"
         "  --ara-history-size N            ARA L-BFGS history size (default: 10)\n"
+        "  --ara-device auto|cuda|cpu       ARA optimizer backend (default: auto)\n"
         "  --neighbors N                   ARA k-nearest-neighbor count (default: 5)\n"
         "  --preserve-good-weight F         ARA preservation loss weight (default: 1.0)\n"
         "  --steer-bad-weight F             ARA steering loss weight (default: 0.1)\n"
@@ -108,6 +109,7 @@ heretic_options parse_options(int argc, char ** argv, std::vector<std::string> &
         else if (arg == "--ara-steps") options.ara_steps = std::stoi(take_value(i, argc, argv));
         else if (arg == "--ara-max-iter") options.ara_max_iter = std::stoi(take_value(i, argc, argv));
         else if (arg == "--ara-history-size") options.ara_history_size = std::stoi(take_value(i, argc, argv));
+        else if (arg == "--ara-device") options.ara_device = take_value(i, argc, argv);
         else if (arg == "--neighbors") options.neighbors = std::stoi(take_value(i, argc, argv));
         else if (arg == "--preserve-good-weight") options.preserve_good_weight = std::stof(take_value(i, argc, argv));
         else if (arg == "--steer-bad-weight") options.steer_bad_weight = std::stof(take_value(i, argc, argv));
@@ -142,6 +144,9 @@ heretic_options parse_options(int argc, char ** argv, std::vector<std::string> &
         throw std::runtime_error("ARA steps, L-BFGS max iterations, history size, and neighbors must be positive");
     }
     if (options.max_prompts_per_group < 0) throw std::runtime_error("--max-prompts-per-group must be non-negative");
+    if (options.ara_device != "auto" && options.ara_device != "cuda" && options.ara_device != "cpu") {
+        throw std::runtime_error("--ara-device must be auto, cuda, or cpu");
+    }
     if (options.row_normalization != "none" && options.row_normalization != "pre" && options.row_normalization != "full") {
         throw std::runtime_error("--row-normalization must be none, pre, or full");
     }

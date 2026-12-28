@@ -4,7 +4,6 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "llama-model.h"
-#include "log.h"
 
 #include <algorithm>
 #include <cmath>
@@ -280,16 +279,8 @@ bool heretic_capture_directions(
     // direction, and good prompts provide the preservation reference.
     const auto capture_group = [&](const std::vector<heretic_prompt> & group, bool is_bad) {
         capture.target_group = is_bad;
-        const char * group_name = is_bad ? "bad" : "good";
-        for (size_t i = 0; i < group.size(); ++i) {
-            const heretic_prompt & prompt = group[i];
-            LOG_INF("Abliteration capture: %s prompt %zu/%zu (line %zu)\n",
-                    group_name, i + 1, group.size(), prompt.line_number);
-            common_log_flush(common_log_main());
+        for (const heretic_prompt & prompt : group) {
             if (!decode_prompt(model, context, prompt, capture.n_tokens, error)) return false;
-            LOG_INF("Abliteration capture: %s prompt %zu/%zu complete (%d tokens)\n",
-                    group_name, i + 1, group.size(), capture.n_tokens);
-            common_log_flush(common_log_main());
         }
         return true;
     };
@@ -356,16 +347,9 @@ bool heretic_capture_module_io(
     std::string & error) {
     const auto capture_group = [&](const std::vector<heretic_prompt> & group, bool is_bad) {
         capture.target_group = is_bad;
-        const char * group_name = is_bad ? "bad" : "good";
-        const size_t total = max_per_group > 0
-            ? std::min(group.size(), (size_t) max_per_group)
-            : group.size();
-        size_t captured = 0;
+        int32_t captured = 0;
         for (const heretic_prompt & prompt : group) {
-            if (captured >= total) break;
-            LOG_INF("ARA capture: %s prompt %zu/%zu (line %zu)\n",
-                    group_name, captured + 1, total, prompt.line_number);
-            common_log_flush(common_log_main());
+            if (max_per_group > 0 && captured >= max_per_group) break;
             capture.current.clear();
             if (!decode_prompt(model, context, prompt, capture.n_tokens, error)) return false;
             for (auto & item : capture.current) {
@@ -377,13 +361,7 @@ bool heretic_capture_module_io(
                 else module.good.push_back(std::move(item.second));
             }
             ++captured;
-            LOG_INF("ARA capture: %s prompt %zu/%zu complete (%zu projections observed, %d tokens)\n",
-                    group_name, captured, total, capture.current.size(), capture.n_tokens);
-            common_log_flush(common_log_main());
         }
-        LOG_INF("ARA capture: completed %s prompt group (%zu/%zu prompts)\n",
-                group_name, captured, total);
-        common_log_flush(common_log_main());
         return true;
     };
     capture.target_diagnostics = {};

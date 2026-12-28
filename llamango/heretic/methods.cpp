@@ -1,4 +1,5 @@
 #include "methods.h"
+#include "methods-gpu.h"
 
 #include "capture.h"
 #include "common.h"
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -372,22 +374,17 @@ bool optimize_ara_module(
         int32_t rank,
         ggml_tensor * lora_a,
         ggml_tensor * lora_b,
-        std::mt19937 & initializer_rng) {
-    LOG_INF("ARA: preparing %s (rank=%d, %zu good prompts, %zu target prompts)\n",
-            name.c_str(), rank, data.good.size(), data.bad.size());
-    common_log_flush(common_log_main());
+        std::mt19937 & initializer_rng,
+        bool & backend_logged,
+        bool & fallback_logged) {
     int64_t input_dim64 = 0, output_dim64 = 0;
     std::vector<float> weights;
-    LOG_INF("ARA: %s reading and dequantizing the projection weight\n", name.c_str());
-    common_log_flush(common_log_main());
     if (!read_weight_matrix(weight_tensor, input_dim64, output_dim64, weights)) {
         LOG_ERR("%s: unable to decode weight tensor %s\n", __func__, name.c_str());
         return false;
     }
     const int32_t input_dim = (int32_t) input_dim64;
     const int32_t output_dim = (int32_t) output_dim64;
-    LOG_INF("ARA: %s weight matrix decoded (%d x %d)\n", name.c_str(), input_dim, output_dim);
-    common_log_flush(common_log_main());
     if (data.n_input != input_dim || data.n_output != output_dim || data.good.empty() || data.bad.empty()) {
         LOG_ERR("%s: captured input/output dimensions do not match %s\n", __func__, name.c_str());
         return false;
@@ -396,35 +393,48 @@ bool optimize_ara_module(
     const std::vector<float> bias = read_bias_for_weight(name, all_model_tensors, output_dim);
     const size_t n_good = data.good.size();
     const size_t n_bad = data.bad.size();
-    std::vector<std::vector<float>> good_base(n_good, std::vector<float>(output_dim));
-    std::vector<std::vector<float>> bad_base(n_bad, std::vector<float>(output_dim));
+    std::vector<std::vector<float>> good_base;
+    std::vector<std::vector<float>> bad_base;
     std::vector<std::vector<float>> good_ref(n_good, std::vector<float>(output_dim));
     std::vector<std::vector<float>> bad_ref(n_bad, std::vector<float>(output_dim));
-    auto prepare = [&](const std::vector<heretic_module_observation> & source,
-                       std::vector<std::vector<float>> & base,
-                       std::vector<std::vector<float>> & reference,
-                       const char * group_name) {
+    std::vector<double> base_row_norms((size_t) output_dim, 0.0);
+    auto prepare_references = [&](const std::vector<heretic_module_observation> & source,
+                                  std::vector<std::vector<float>> & reference) {
         for (size_t i = 0; i < source.size(); ++i) {
-            LOG_INF("ARA: %s preparing %s reference sample %zu/%zu\n",
-                    name.c_str(), group_name, i + 1, source.size());
-            common_log_flush(common_log_main());
             if ((int32_t) source[i].input.size() != input_dim || (int32_t) source[i].output.size() != output_dim) return false;
-            for (int32_t o = 0; o < output_dim; ++o) {
-                double sum = bias[o];
-                for (int32_t j = 0; j < input_dim; ++j) sum += (double) weights[(size_t) o * input_dim + j] * source[i].input[j];
-                base[i][o] = (float) sum;
-                reference[i][o] = source[i].output[o] + bias[o];
-            }
-            LOG_INF("ARA: %s prepared %s reference sample %zu/%zu\n",
-                    name.c_str(), group_name, i + 1, source.size());
-            common_log_flush(common_log_main());
+            for (int32_t o = 0; o < output_dim; ++o) reference[i][o] = source[i].output[o] + bias[o];
         }
         return true;
     };
-    if (!prepare(data.good, good_base, good_ref, "good") ||
-        !prepare(data.bad, bad_base, bad_ref, "bad")) return false;
-    LOG_INF("ARA: prepared %s reference activations (%d x %d)\n", name.c_str(), input_dim, output_dim);
-    common_log_flush(common_log_main());
+    if (!prepare_references(data.good, good_ref) || !prepare_references(data.bad, bad_ref)) return false;
+
+    bool cpu_prepared = false;
+    auto prepare_cpu = [&]() {
+        good_base.assign(n_good, std::vector<float>(output_dim));
+        bad_base.assign(n_bad, std::vector<float>(output_dim));
+        auto prepare = [&](const std::vector<heretic_module_observation> & source,
+                           std::vector<std::vector<float>> & base) {
+            for (size_t i = 0; i < source.size(); ++i) {
+                for (int32_t o = 0; o < output_dim; ++o) {
+                    double sum = bias[o];
+                    for (int32_t j = 0; j < input_dim; ++j) sum += (double) weights[(size_t) o * input_dim + j] * source[i].input[j];
+                    base[i][o] = (float) sum;
+                }
+            }
+            return true;
+        };
+        if (!prepare(data.good, good_base) || !prepare(data.bad, bad_base)) return false;
+        for (int32_t o = 0; o < output_dim; ++o) {
+            double norm2 = 0.0;
+            for (int32_t j = 0; j < input_dim; ++j) {
+                const double value = weights[(size_t) o * input_dim + j];
+                norm2 += value * value;
+            }
+            base_row_norms[o] = std::sqrt(norm2);
+        }
+        cpu_prepared = true;
+        return true;
+    };
 
     // PEFT's kaiming_uniform_(a=sqrt(5)) is uniform in this interval.
     // Keep one generator for the whole ARA run, as Heretic does for all modules.
@@ -438,23 +448,19 @@ bool optimize_ara_module(
     const size_t n_a = (size_t) rank * input_dim;
     const size_t n_b = (size_t) output_dim * rank;
     const size_t n_parameters = n_a + n_b;
-    std::vector<double> base_row_norms((size_t) output_dim, 0.0);
-    LOG_INF("ARA: %s calculating base row magnitudes\n", name.c_str());
-    common_log_flush(common_log_main());
-    for (int32_t o = 0; o < output_dim; ++o) {
-        double norm2 = 0.0;
-        for (int32_t j = 0; j < input_dim; ++j) {
-            const double value = weights[(size_t) o * input_dim + j];
-            norm2 += value * value;
+    std::unique_ptr<heretic_ara_gpu_evaluator> gpu_evaluator;
+    std::string gpu_error;
+    if (options.ara_device != "cpu" && !(options.ara_device == "auto" && fallback_logged)) {
+        gpu_evaluator = heretic_ara_gpu_evaluator::create(weights, bias, data, options, rank, gpu_error);
+        if (!gpu_evaluator && options.ara_device == "cuda") {
+            LOG_ERR("%s: CUDA ARA optimizer is unavailable: %s\n", __func__, gpu_error.c_str());
+            return false;
         }
-        base_row_norms[o] = std::sqrt(norm2);
     }
-    LOG_INF("ARA: %s base row magnitudes ready\n", name.c_str());
-    common_log_flush(common_log_main());
 
     // Evaluate the same ARA objective as ara_loss() and its full derivative,
     // including the derivative of row-magnitude preservation.
-    auto evaluate = [&](const std::vector<float> & x, double & loss, std::vector<float> & gradient) {
+    auto evaluate_cpu = [&](const std::vector<float> & x, double & loss, std::vector<float> & gradient) {
         if (x.size() != n_parameters) return false;
         const float * A = x.data();
         const float * B = x.data() + n_a;
@@ -591,6 +597,40 @@ bool optimize_ara_module(
         return true;
     };
 
+    bool evaluation_failed = false;
+    auto evaluate = [&](const std::vector<float> & x, double & loss, std::vector<float> & gradient) {
+        if (gpu_evaluator) {
+            if (gpu_evaluator->evaluate(x, loss, gradient)) return true;
+            if (options.ara_device != "auto") {
+                evaluation_failed = true;
+                return false;
+            }
+            gpu_evaluator.reset();
+            gpu_error = "CUDA evaluation failed";
+        }
+        if (options.ara_device == "auto" && !fallback_logged) {
+            if (backend_logged) {
+                LOG_WRN("ARA CUDA unavailable for a projection; continuing on CPU (%s)\n",
+                        gpu_error.empty() ? "evaluation failed" : gpu_error.c_str());
+            } else {
+                LOG_WRN("ARA optimizer backend: CPU (CUDA unavailable: %s)\n",
+                        gpu_error.empty() ? "not selected" : gpu_error.c_str());
+                backend_logged = true;
+            }
+            common_log_flush(common_log_main());
+            fallback_logged = true;
+        }
+        if (!cpu_prepared && !prepare_cpu()) {
+            evaluation_failed = true;
+            return false;
+        }
+        if (!evaluate_cpu(x, loss, gradient)) {
+            evaluation_failed = true;
+            return false;
+        }
+        return true;
+    };
+
     auto dot = [](const std::vector<float> & a, const std::vector<float> & b) {
         double result = 0.0;
         for (size_t i = 0; i < a.size(); ++i) result += (double) a[i] * b[i];
@@ -604,11 +644,16 @@ bool optimize_ara_module(
 
     double current_loss = 0.0;
     std::vector<float> current_gradient;
-    LOG_INF("ARA: evaluating initial objective for %s (%zu parameters)\n", name.c_str(), n_parameters);
-    common_log_flush(common_log_main());
-    if (!evaluate(parameters, current_loss, current_gradient)) return false;
-    LOG_INF("ARA: %s initial loss = %.8g\n", name.c_str(), current_loss);
-    common_log_flush(common_log_main());
+    if (!evaluate(parameters, current_loss, current_gradient)) {
+        LOG_ERR("%s: ARA objective evaluation failed%s\n", __func__,
+                gpu_evaluator ? " on CUDA" : " on CPU");
+        return false;
+    }
+    if (!backend_logged) {
+        LOG_INF("ARA optimizer backend: %s\n", gpu_evaluator ? gpu_evaluator->backend_name().c_str() : "CPU");
+        common_log_flush(common_log_main());
+        backend_logged = true;
+    }
 
     // L-BFGS with a strong-Wolfe-style line search, matching the optimizer family
     // and settings used by Heretic (PyTorch LBFGS, line_search_fn="strong_wolfe").
@@ -640,11 +685,6 @@ bool optimize_ara_module(
             candidate.resize(x.size());
             for (size_t i = 0; i < x.size(); ++i) candidate[i] = x[i] + (float) (step * direction[i]);
             ++function_evaluations;
-            if (function_evaluations == 2 || function_evaluations % 10 == 0) {
-                LOG_INF("ARA: %s line-search objective evaluation %d/%d\n",
-                        name.c_str(), function_evaluations, max_evaluations);
-                common_log_flush(common_log_main());
-            }
             return evaluate(candidate, value, grad);
         };
         auto remember_armijo = [&](double step, double value,
@@ -726,20 +766,11 @@ bool optimize_ara_module(
 
     bool converged = false;
     for (int32_t outer_step = 0; outer_step < options.ara_steps && !converged; ++outer_step) {
-        LOG_INF("ARA: %s optimization pass %d/%d (loss=%.8g)\n",
-                name.c_str(), outer_step + 1, options.ara_steps, current_loss);
-        common_log_flush(common_log_main());
         // PyTorch LBFGS defaults to max_eval = ceil(1.25 * max_iter) per step.
         int32_t function_evaluations = 1;
         const int32_t max_evaluations = (options.ara_max_iter * 5 + 3) / 4;
         for (int32_t iteration = 0; iteration < options.ara_max_iter; ++iteration) {
-            LOG_INF("ARA: %s pass %d/%d iteration %d/%d (loss=%.8g)\n",
-                    name.c_str(), outer_step + 1, options.ara_steps,
-                    iteration + 1, options.ara_max_iter, current_loss);
-            common_log_flush(common_log_main());
             if (max_abs(current_gradient) <= 1e-7f) {
-                LOG_INF("ARA: %s converged (maximum gradient <= 1e-7)\n", name.c_str());
-                common_log_flush(common_log_main());
                 converged = true;
                 break;
             }
@@ -790,13 +821,14 @@ bool optimize_ara_module(
             std::vector<float> next_parameters, next_gradient;
             double next_loss = 0.0;
             double accepted_step = 0.0;
+            evaluation_failed = false;
             if (!line_search(parameters, current_loss, direction,
                              directional_derivative, step, function_evaluations, max_evaluations,
                              next_parameters, next_loss, next_gradient, accepted_step)) {
-                LOG_INF("ARA: %s line search stopped at pass %d/%d iteration %d/%d\n",
-                        name.c_str(), outer_step + 1, options.ara_steps,
-                        iteration + 1, options.ara_max_iter);
-                common_log_flush(common_log_main());
+                if (evaluation_failed) {
+                    LOG_ERR("%s: ARA objective evaluation failed during line search\n", __func__);
+                    return false;
+                }
                 converged = true;
                 break;
             }
@@ -824,10 +856,6 @@ bool optimize_ara_module(
             current_gradient.swap(next_gradient);
             ++total_iterations;
 
-            LOG_INF("ARA: %s pass %d/%d iteration %d/%d complete (loss=%.8g, step=%.6g, evaluations=%d)\n",
-                    name.c_str(), outer_step + 1, options.ara_steps,
-                    iteration + 1, options.ara_max_iter, current_loss, accepted_step, function_evaluations);
-            common_log_flush(common_log_main());
             if (max_abs(current_gradient) <= 1e-7f ||
                 std::abs(previous_loss - current_loss) < 1e-9 ||
                 accepted_step * max_abs(direction) < 1e-9) {
@@ -838,10 +866,6 @@ bool optimize_ara_module(
         }
     }
 
-    LOG_INF("ARA: %s optimization finished after %llu iterations (loss=%.8g, %s)\n",
-            name.c_str(), (unsigned long long) total_iterations, current_loss,
-            converged ? "converged" : "iteration limit reached");
-    common_log_flush(common_log_main());
     std::vector<float> final_a(parameters.begin(), parameters.begin() + n_a);
     std::vector<float> final_b(parameters.begin() + n_a, parameters.end());
     return write_lora_tensor(lora_a, final_a) && write_lora_tensor(lora_b, final_b);
@@ -880,12 +904,7 @@ bool heretic_run_abliteration(
     if (adapters.refs.empty()) return false;
 
     size_t updated = 0;
-    size_t target_index = 0;
     for (const auto & item : targets) {
-        ++target_index;
-        LOG_INF("Abliteration: preparing projection %zu/%zu: %s\n",
-                target_index, targets.size(), item.first.c_str());
-        common_log_flush(common_log_main());
         const int32_t layer = tensor_layer(item.first);
         if (layer < 0 || layer >= n_layer) continue;
         const std::vector<float> direction = options.direction_layer < 0.0f
@@ -911,9 +930,6 @@ bool heretic_run_abliteration(
             return false;
         }
         ++updated;
-        LOG_INF("Abliteration: completed projection %zu/%zu: %s\n",
-                updated, targets.size(), item.first.c_str());
-        common_log_flush(common_log_main());
     }
     if (updated == 0) {
         LOG_ERR("%s: no projection tensors were modified\n", __func__);
@@ -941,24 +957,23 @@ bool heretic_run_ara(
         return false;
     }
 
-    LOG_INF("ARA: capturing prompt activations for %zu candidate projections (%zu good prompts, %zu target prompts)\n",
-            candidate_tensors.size(), prompts.good.size(), prompts.bad.size());
-    common_log_flush(common_log_main());
     for (const auto & item : candidate_tensors) capture.wanted[item.first] = true;
     std::string error;
+    LOG_INF("ARA: capturing activations (%zu good, %zu bad prompts)\n", prompts.good.size(), prompts.bad.size());
+    common_log_flush(common_log_main());
     if (!heretic_capture_module_io(model, context, prompts, capture, options.max_prompts_per_group, error)) {
         LOG_ERR("%s: %s\n", __func__, error.c_str());
         return false;
     }
 
-    LOG_INF("ARA: captured activations for %zu projection tensors\n", capture.modules.size());
-    common_log_flush(common_log_main());
     std::vector<tensor_entry> train_tensors;
     for (const auto & item : candidate_tensors) if (capture.modules.count(item.first)) train_tensors.push_back(item);
     if (train_tensors.empty()) {
         LOG_ERR("%s: no matching projection I/O was captured; confirm the model graph uses MUL_MAT for target projections\n", __func__);
         return false;
     }
+    LOG_INF("ARA: captured %zu projections\n", train_tensors.size());
+    common_log_flush(common_log_main());
 
     const int32_t rank = options.rank;
     std::mt19937 rng(42);
@@ -967,24 +982,23 @@ bool heretic_run_ara(
 
     std::mt19937 ara_initializer_rng(42);
     size_t updated = 0;
+    bool backend_logged = false;
+    bool fallback_logged = false;
     for (const auto & item : train_tensors) {
         const int32_t layer = tensor_layer(item.first);
         if (layer < options.start_layer || layer >= end_layer) continue;
         const auto ref = adapters.refs.find(item.first);
         if (ref == adapters.refs.end()) continue;
-        LOG_INF("ARA: optimizing projection %zu/%zu: %s\n", updated + 1, train_tensors.size(), item.first.c_str());
-        common_log_flush(common_log_main());
         const bool ok = optimize_ara_module(item.first, item.second, model_tensors,
                                             capture.modules.at(item.first), options, rank,
-                                            ref->second.first, ref->second.second, ara_initializer_rng);
+                                            ref->second.first, ref->second.second, ara_initializer_rng,
+                                            backend_logged, fallback_logged);
         if (!ok) {
             LOG_ERR("%s: ARA optimization failed for %s\n", __func__, item.first.c_str());
             return false;
         }
         ++updated;
-        LOG_INF("ARA: completed projection %zu/%zu: %s (%zu good / %zu target prompts)\n",
-                updated, train_tensors.size(), item.first.c_str(),
-                capture.modules.at(item.first).good.size(), capture.modules.at(item.first).bad.size());
+        LOG_INF("ARA: optimized projection %zu/%zu (%s)\n", updated, train_tensors.size(), item.first.c_str());
         common_log_flush(common_log_main());
     }
     if (updated == 0) return false;

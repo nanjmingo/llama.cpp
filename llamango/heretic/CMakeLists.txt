@@ -7,6 +7,7 @@ add_executable(${TARGET}
     methods.cpp
     ../qlora/adapter.cpp
     ../qlora/adapter-save.cpp
+    methods-gpu.cpp
 )
 
 target_include_directories(${TARGET} PRIVATE
