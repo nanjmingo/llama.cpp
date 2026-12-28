@@ -1,4 +1,5 @@
 #include "methods.h"
+#include "methods-parallel.h"
 #ifdef HERETIC_USE_CUDA
 #include "methods-gpu.h"
 #endif
@@ -623,15 +624,13 @@ bool optimize_ara_module(
     };
 #endif
 
-    auto dot = [](const std::vector<float> & a, const std::vector<float> & b) {
-        double result = 0.0;
-        for (size_t i = 0; i < a.size(); ++i) result += (double) a[i] * b[i];
-        return result;
+    heretic_detail::parallel_executor executor(n_parameters, options.n_threads);
+    auto dot = [&](const std::vector<float> & a, const std::vector<float> & b) {
+        if (a.size() != b.size()) return 0.0;
+        return executor.sum(a.size(), [&](size_t i) { return (double) a[i] * b[i]; });
     };
-    auto max_abs = [](const std::vector<float> & values) {
-        float result = 0.0f;
-        for (float value : values) result = std::max(result, std::abs(value));
-        return result;
+    auto max_abs = [&](const std::vector<float> & values) {
+        return executor.max(values.size(), [&](size_t i) { return std::abs(values[i]); });
     };
 
     double current_loss = 0.0;
@@ -683,7 +682,9 @@ bool optimize_ara_module(
         auto evaluate_step = [&](double step, double & value, std::vector<float> & grad, std::vector<float> & candidate) {
             if (function_evaluations >= max_evaluations) return false;
             candidate.resize(x.size());
-            for (size_t i = 0; i < x.size(); ++i) candidate[i] = x[i] + (float) (step * direction[i]);
+            executor.for_each(x.size(), [&](size_t i) {
+                candidate[i] = x[i] + (float) (step * direction[i]);
+            });
             ++function_evaluations;
             return evaluate(candidate, value, grad);
         };
@@ -780,9 +781,9 @@ bool optimize_ara_module(
             for (size_t reverse = history_s.size(); reverse > 0; --reverse) {
                 const size_t index = reverse - 1;
                 alpha[index] = history_rho[index] * dot(history_s[index], direction);
-                for (size_t j = 0; j < n_parameters; ++j) {
+                executor.for_each(n_parameters, [&](size_t j) {
                     direction[j] -= (float) (alpha[index] * history_y[index][j]);
-                }
+                });
             }
             double h_diag = 1.0;
             if (!history_s.empty()) {
@@ -791,15 +792,17 @@ bool optimize_ara_module(
                 const double yy = dot(history_y[last], history_y[last]);
                 if (yy > 0.0) h_diag = ys / yy;
             }
-            for (float & value : direction) value = (float) (value * h_diag);
+            executor.for_each(n_parameters, [&](size_t j) {
+                direction[j] = (float) (direction[j] * h_diag);
+            });
             for (size_t index = 0; index < history_s.size(); ++index) {
                 const double beta = history_rho[index] * dot(history_y[index], direction);
                 const double coefficient = alpha[index] - beta;
-                for (size_t j = 0; j < n_parameters; ++j) {
+                executor.for_each(n_parameters, [&](size_t j) {
                     direction[j] += (float) (coefficient * history_s[index][j]);
-                }
+                });
             }
-            for (float & value : direction) value = -value;
+            executor.for_each(n_parameters, [&](size_t j) { direction[j] = -direction[j]; });
 
             double directional_derivative = dot(current_gradient, direction);
             if (!(directional_derivative < -1e-12) || !std::isfinite(directional_derivative)) {
@@ -807,14 +810,14 @@ bool optimize_ara_module(
                 history_y.clear();
                 history_rho.clear();
                 direction = current_gradient;
-                for (float & value : direction) value = -value;
+                executor.for_each(n_parameters, [&](size_t j) { direction[j] = -direction[j]; });
                 directional_derivative = -dot(current_gradient, current_gradient);
             }
 
             double step = options.learning_rate;
             if (total_iterations == 0) {
-                double gradient_l1 = 0.0;
-                for (float value : current_gradient) gradient_l1 += std::abs(value);
+                const double gradient_l1 = executor.sum(current_gradient.size(),
+                    [&](size_t i) { return std::abs(current_gradient[i]); });
                 if (gradient_l1 > 0.0) step *= std::min(1.0, 1.0 / gradient_l1);
             }
 
@@ -834,10 +837,10 @@ bool optimize_ara_module(
             }
 
             std::vector<float> s_vector(n_parameters), y_vector(n_parameters);
-            for (size_t i = 0; i < n_parameters; ++i) {
+            executor.for_each(n_parameters, [&](size_t i) {
                 s_vector[i] = next_parameters[i] - parameters[i];
                 y_vector[i] = next_gradient[i] - current_gradient[i];
-            }
+            });
             const double ys = dot(y_vector, s_vector);
             if (ys > 1e-10 && std::isfinite(ys)) {
                 if ((int32_t) history_s.size() == options.ara_history_size) {

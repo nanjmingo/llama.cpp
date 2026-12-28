@@ -68,6 +68,116 @@ bool pack_references(
     return true;
 }
 
+bool get_tensor(ggml_tensor * tensor, std::vector<float> & values) {
+    if (!tensor) return false;
+    const int64_t count = ggml_nelements(tensor);
+    if (count <= 0) return false;
+    values.resize((size_t) count);
+    ggml_backend_tensor_get(tensor, values.data(), 0, values.size() * sizeof(float));
+    return true;
+}
+
+bool precompute_fixed_tensors(
+        ggml_backend_t backend,
+        int32_t input_dim,
+        int32_t output_dim,
+        size_t n_good,
+        size_t n_bad,
+        const std::vector<float> & weights,
+        const std::vector<float> & good_inputs,
+        const std::vector<float> & bad_inputs,
+        const std::vector<float> & good_references,
+        const std::vector<float> & bad_references,
+        std::vector<float> & base_good,
+        std::vector<float> & base_bad,
+        std::vector<float> & weight_norm,
+        std::vector<float> & good_reference_norm,
+        std::vector<float> & bad_reference_norm,
+        std::string & error) {
+    ggml_init_params params = { k_context_size, nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    if (!ctx) {
+        error = "failed to create CUDA ARA precomputation context";
+        return false;
+    }
+
+    ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, input_dim, output_dim);
+    ggml_tensor * input_good = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, input_dim, n_good);
+    ggml_tensor * input_bad = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, input_dim, n_bad);
+    ggml_tensor * reference_good = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, output_dim, n_good);
+    ggml_tensor * reference_bad = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, output_dim, n_bad);
+    if (!weight || !input_good || !input_bad || !reference_good || !reference_bad) {
+        error = "failed to allocate CUDA ARA precomputation tensors";
+        ggml_free(ctx);
+        return false;
+    }
+
+    ggml_set_input(weight);
+    ggml_set_input(input_good);
+    ggml_set_input(input_bad);
+    ggml_set_input(reference_good);
+    ggml_set_input(reference_bad);
+
+    ggml_tensor * fixed_base_good = ggml_mul_mat(ctx, weight, input_good);
+    ggml_tensor * fixed_base_bad = ggml_mul_mat(ctx, weight, input_bad);
+    ggml_tensor * fixed_weight_norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, weight)));
+    ggml_tensor * fixed_good_reference_norm = ggml_sum_rows(ctx, ggml_sqr(ctx, reference_good));
+    ggml_tensor * fixed_bad_reference_norm = ggml_sum_rows(ctx, ggml_sqr(ctx, reference_bad));
+    if (!fixed_base_good || !fixed_base_bad || !fixed_weight_norm ||
+        !fixed_good_reference_norm || !fixed_bad_reference_norm) {
+        error = "failed to construct CUDA ARA precomputation graph";
+        ggml_free(ctx);
+        return false;
+    }
+    ggml_set_output(fixed_base_good);
+    ggml_set_output(fixed_base_bad);
+    ggml_set_output(fixed_weight_norm);
+    ggml_set_output(fixed_good_reference_norm);
+    ggml_set_output(fixed_bad_reference_norm);
+
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx, k_graph_size, true);
+    if (!graph) {
+        error = "failed to create CUDA ARA precomputation graph";
+        ggml_free(ctx);
+        return false;
+    }
+    ggml_build_forward_expand(graph, fixed_base_good);
+    ggml_build_forward_expand(graph, fixed_base_bad);
+    ggml_build_forward_expand(graph, fixed_weight_norm);
+    ggml_build_forward_expand(graph, fixed_good_reference_norm);
+    ggml_build_forward_expand(graph, fixed_bad_reference_norm);
+
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        ggml_tensor * node = ggml_graph_node(graph, i);
+        if (node->op != GGML_OP_NONE && !ggml_backend_supports_op(backend, node)) {
+            error = std::string("CUDA backend does not support ARA precomputation operation ") + ggml_op_name(node->op);
+            ggml_free(ctx);
+            return false;
+        }
+    }
+
+    ggml_gallocr_t allocator = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    if (!allocator || !ggml_gallocr_alloc_graph(allocator, graph) ||
+        !set_tensor(weight, weights) || !set_tensor(input_good, good_inputs) ||
+        !set_tensor(input_bad, bad_inputs) || !set_tensor(reference_good, good_references) ||
+        !set_tensor(reference_bad, bad_references)) {
+        error = "failed to allocate or initialize CUDA ARA precomputation graph";
+        if (allocator) ggml_gallocr_free(allocator);
+        ggml_free(ctx);
+        return false;
+    }
+
+    const bool computed = ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS &&
+        get_tensor(fixed_base_good, base_good) && get_tensor(fixed_base_bad, base_bad) &&
+        get_tensor(fixed_weight_norm, weight_norm) &&
+        get_tensor(fixed_good_reference_norm, good_reference_norm) &&
+        get_tensor(fixed_bad_reference_norm, bad_reference_norm);
+
+    if (!computed) error = "failed to compute fixed CUDA ARA tensors";
+    ggml_gallocr_free(allocator);
+    ggml_free(ctx);
+    return computed;
+}
 
 } // namespace
 
@@ -80,6 +190,11 @@ struct heretic_ara_gpu_evaluator::impl {
     ggml_tensor * parameters_b = nullptr;
     ggml_tensor * reference_good = nullptr;
     ggml_tensor * reference_bad = nullptr;
+    ggml_tensor * base_good = nullptr;
+    ggml_tensor * base_bad = nullptr;
+    ggml_tensor * weight_norm = nullptr;
+    ggml_tensor * reference_good_norm = nullptr;
+    ggml_tensor * reference_bad_norm = nullptr;
     ggml_tensor * output_bad = nullptr;
     ggml_tensor * loss = nullptr;
     ggml_tensor * gradient_a = nullptr;
@@ -155,6 +270,15 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
         return nullptr;
     }
 
+    std::vector<float> base_good_values, base_bad_values, weight_norm_values;
+    std::vector<float> good_reference_norm_values, bad_reference_norm_values;
+    if (!precompute_fixed_tensors(state->backend, state->input_dim, state->output_dim,
+            state->n_good, state->n_bad, weights, good_inputs, bad_inputs,
+            good_references, bad_references, base_good_values, base_bad_values,
+            weight_norm_values, good_reference_norm_values, bad_reference_norm_values, error)) {
+        return nullptr;
+    }
+
     ggml_init_params params = { k_context_size, nullptr, true };
     state->context = ggml_init(params);
     if (!state->context) {
@@ -168,11 +292,18 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
     ggml_tensor * input_bad = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->input_dim, state->n_bad);
     state->reference_good = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->output_dim, state->n_good);
     state->reference_bad = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->output_dim, state->n_bad);
+    state->base_good = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->output_dim, state->n_good);
+    state->base_bad = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->output_dim, state->n_bad);
+    state->weight_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, state->output_dim);
+    state->reference_good_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, state->n_good);
+    state->reference_bad_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, state->n_bad);
     ggml_tensor * bias_tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, state->output_dim);
     state->parameters_a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state->input_dim, rank);
     state->parameters_b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, state->output_dim);
 
     if (!weight || !input_good || !input_bad || !state->reference_good || !state->reference_bad ||
+        !state->base_good || !state->base_bad || !state->weight_norm ||
+        !state->reference_good_norm || !state->reference_bad_norm ||
         !bias_tensor || !state->parameters_a || !state->parameters_b) {
         error = "failed to allocate CUDA ARA graph tensors";
         return nullptr;
@@ -183,6 +314,11 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
     ggml_set_input(input_bad);
     ggml_set_input(state->reference_good);
     ggml_set_input(state->reference_bad);
+    ggml_set_input(state->base_good);
+    ggml_set_input(state->base_bad);
+    ggml_set_input(state->weight_norm);
+    ggml_set_input(state->reference_good_norm);
+    ggml_set_input(state->reference_bad_norm);
     ggml_set_input(bias_tensor);
     ggml_set_input(state->parameters_a);
     ggml_set_input(state->parameters_b);
@@ -193,6 +329,11 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
     ggml_set_output(input_bad);
     ggml_set_output(state->reference_good);
     ggml_set_output(state->reference_bad);
+    ggml_set_output(state->base_good);
+    ggml_set_output(state->base_bad);
+    ggml_set_output(state->weight_norm);
+    ggml_set_output(state->reference_good_norm);
+    ggml_set_output(state->reference_bad_norm);
     ggml_set_output(bias_tensor);
     ggml_set_output(state->parameters_a);
     ggml_set_output(state->parameters_b);
@@ -203,7 +344,6 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
         ggml_tensor * transposed_a = ggml_cont(ctx, ggml_transpose(ctx, state->parameters_a));
         ggml_tensor * update_t = ggml_mul_mat(ctx, state->parameters_b, transposed_a);
         ggml_tensor * effective_weight = ggml_add(ctx, weight, ggml_transpose(ctx, update_t));
-        ggml_tensor * weight_norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, weight)));
         ggml_tensor * effective_norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, effective_weight)));
         ggml_tensor * epsilon = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
         if (!epsilon) {
@@ -214,11 +354,10 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
         ggml_set_output(epsilon);
         epsilon_inputs.push_back(epsilon);
         row_scale = ggml_reshape_2d(ctx,
-            ggml_div(ctx, weight_norm, ggml_add(ctx, effective_norm, epsilon)), state->output_dim, 1);
+            ggml_div(ctx, state->weight_norm, ggml_add(ctx, effective_norm, epsilon)), state->output_dim, 1);
     }
 
-    auto make_output = [&](ggml_tensor * input) {
-        ggml_tensor * base = ggml_mul_mat(ctx, weight, input);
+    auto make_output = [&](ggml_tensor * input, ggml_tensor * base) {
         ggml_tensor * low_rank = ggml_mul_mat(ctx, state->parameters_b,
             ggml_mul_mat(ctx, state->parameters_a, input));
         ggml_tensor * output = ggml_add(ctx, base, low_rank);
@@ -226,8 +365,8 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
         return ggml_add(ctx, output, bias_tensor);
     };
 
-    ggml_tensor * output_good = make_output(input_good);
-    state->output_bad = make_output(input_bad);
+    ggml_tensor * output_good = make_output(input_good, state->base_good);
+    state->output_bad = make_output(input_bad, state->base_bad);
     ggml_set_output(state->output_bad);
 
     ggml_tensor * good_difference = ggml_sub(ctx, output_good, state->reference_good);
@@ -235,9 +374,8 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
         options.preserve_good_weight / (float) (state->n_good * (size_t) state->output_dim));
 
     ggml_tensor * bad_output_3d = ggml_reshape_3d(ctx, state->output_bad, state->output_dim, 1, state->n_bad);
-    auto make_knn_loss = [&](ggml_tensor * references, size_t n_candidates, size_t n_neighbors) {
+    auto make_knn_loss = [&](ggml_tensor * references, ggml_tensor * reference_norm, size_t n_neighbors) {
         ggml_tensor * bad_norm = ggml_sum_rows(ctx, ggml_sqr(ctx, state->output_bad));
-        ggml_tensor * reference_norm = ggml_sum_rows(ctx, ggml_sqr(ctx, references));
         ggml_tensor * dot = ggml_mul_mat(ctx, references, state->output_bad);
         ggml_tensor * reference_norm_repeated = ggml_repeat(ctx, ggml_transpose(ctx, reference_norm), dot);
         ggml_tensor * bad_norm_repeated = ggml_repeat(ctx, bad_norm, dot);
@@ -259,8 +397,8 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
         return ggml_scale(ctx, ggml_sum(ctx, distance),
             1.0f / (float) (n_neighbors * state->n_bad));
     };
-    ggml_tensor * good_knn_loss = make_knn_loss(state->reference_good, state->n_good, state->n_good_neighbors);
-    ggml_tensor * bad_knn_loss = make_knn_loss(state->reference_bad, state->n_bad, state->n_bad_neighbors);
+    ggml_tensor * good_knn_loss = make_knn_loss(state->reference_good, state->reference_good_norm, state->n_good_neighbors);
+    ggml_tensor * bad_knn_loss = make_knn_loss(state->reference_bad, state->reference_bad_norm, state->n_bad_neighbors);
     if (!good_knn_loss || !bad_knn_loss) {
         error = "failed to create CUDA ARA kNN graph";
         return nullptr;
@@ -304,7 +442,10 @@ std::unique_ptr<heretic_ara_gpu_evaluator> heretic_ara_gpu_evaluator::create(
     }
     if (!set_tensor(weight, weights) || !set_tensor(input_good, good_inputs) || !set_tensor(input_bad, bad_inputs) ||
         !set_tensor(state->reference_good, good_references) || !set_tensor(state->reference_bad, bad_references) ||
-        !set_tensor(bias_tensor, bias)) {
+        !set_tensor(state->base_good, base_good_values) || !set_tensor(state->base_bad, base_bad_values) ||
+        !set_tensor(state->weight_norm, weight_norm_values) ||
+        !set_tensor(state->reference_good_norm, good_reference_norm_values) ||
+        !set_tensor(state->reference_bad_norm, bad_reference_norm_values) || !set_tensor(bias_tensor, bias)) {
         error = "failed to initialize CUDA ARA graph inputs";
         return nullptr;
     }

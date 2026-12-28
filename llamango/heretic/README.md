@@ -70,7 +70,7 @@ Load the resulting adapter with llama.cpp's existing LoRA adapter support. Adapt
 - `--start-layer N`, `--end-layer N`: edit the half-open block range `[start, end)`. The default is all layers.
 - `--rank N`: LoRA rank. Defaults: 3 for full-normalization abliteration, 50 for ARA. Abliteration with `none` or `pre` normalization always uses rank 1.
 - `--apply-chat-template` / `--raw-prompts`: choose prompt formatting.
-- llama.cpp load/context flags such as `-ngl`, `-c`, `-t`, `--device`, and `--flash-attn` are forwarded to the common parameter parser.
+- llama.cpp load/context flags such as `-ngl`, `-c`, `-t`, `--device`, and `--flash-attn` are forwarded to the common parameter parser. `-t` also controls CPU-side ARA L-BFGS vector operations.
 
 ### Abliteration options
 
