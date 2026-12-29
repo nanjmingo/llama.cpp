@@ -116,11 +116,14 @@ static __dpct_inline__ void cross_entropy_loss_back_f32_kernel(
     max_logit = warp_reduce_max<WARP_SIZE>(max_logit);
 
     float sum_exp = 0.0f;
+    float label_sum = 0.0f;
     float * y = dst;
     x = logits;
-    for (int i = tid; i < nclasses; i += WARP_SIZE, x += step_logits, y += step_dst) {
+    const float * l = labels;
+    for (int i = tid; i < nclasses; i += WARP_SIZE, x += step_logits, l += step_labels, y += step_dst) {
         const float v = sycl::exp((has_shared ? smem[i] : *x) - max_logit);
         sum_exp += v;
+        label_sum += *l;
         if (has_shared) {
             smem[i] = v;
         } else {
@@ -128,13 +131,15 @@ static __dpct_inline__ void cross_entropy_loss_back_f32_kernel(
         }
     }
     sum_exp = warp_reduce_sum<WARP_SIZE>(sum_exp);
-    const float inv_sum = 1.0f / sum_exp;
+    label_sum = warp_reduce_sum<WARP_SIZE>(label_sum);
+    const float sm_scale = label_sum / sum_exp;
 
     const float d_by_nrows = grad[0] / (float) nrows;
     y = dst;
-    for (int i = tid; i < nclasses; i += WARP_SIZE, labels += step_labels, y += step_dst) {
+    l = labels;
+    for (int i = tid; i < nclasses; i += WARP_SIZE, l += step_labels, y += step_dst) {
         const float sm_num = has_shared ? smem[i] : *y;
-        *y = (sm_num * inv_sum - labels[0]) * d_by_nrows;
+        *y = (sm_num * sm_scale - *l) * d_by_nrows;
     }
 }
 
